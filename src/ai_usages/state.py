@@ -1,0 +1,36 @@
+"""State directory and atomic JSON files."""
+import json
+import os
+import tempfile
+
+
+def state_dir():
+    path = os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages')
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def write_json(path, data):
+    """Write `data` as JSON with mode 0600, replacing `path` atomically."""
+    directory = os.path.dirname(path) or '.'
+    fd, tmp = tempfile.mkstemp(prefix='.tmp-', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write('\n')
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path):
+    """The parsed file, or None when it is missing or not valid JSON."""
+    try:
+        with open(path, encoding='utf-8') as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None

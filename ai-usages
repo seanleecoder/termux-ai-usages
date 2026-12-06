@@ -1,0 +1,10 @@
+#!/data/data/com.termux/files/usr/bin/python3 -IB
+"""Entry point: run from anywhere, e.g. symlinked into ~/.local/bin."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), 'src'))
+
+from ai_usages.__main__ import main  # noqa: E402
+
+sys.exit(main())

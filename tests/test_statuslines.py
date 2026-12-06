@@ -1,0 +1,142 @@
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'src'))
+
+from ai_usages import __main__ as cli, agy_statusline  # noqa: E402
+from ai_usages.state import read_json  # noqa: E402
+
+def read(path):
+    with open(path, encoding='utf-8') as handle:
+        return handle.read()
+
+
+STATUSLINE = os.path.expanduser('~/src/personal/agent-config/toolkit/statusline/claude-statusline.py')
+
+
+def agy_payload(**quota):
+    return {'cwd': '/p/ai-usages', 'workspace': {'current_dir': '/p/ai-usages', 'project_dir': '/p/ai-usages'},
+            'email': 'someone@example.com', 'conversation_id': 'abc',
+            'context_window': {'used_percentage': 42.4}, 'quota': quota}
+
+
+class AgyStatuslineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {'AI_USAGES_STATE': self.tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_script(self, data):
+        stdin = data if isinstance(data, str) else json.dumps(data)
+        return subprocess.run([sys.executable, '-I', '-B', agy_statusline.__file__], input=stdin,
+                              capture_output=True, text=True, env=dict(os.environ), timeout=30)
+
+    def test_same_format_as_claude(self):
+        agy = agy_payload(**{'gemini-weekly': {'remaining_fraction': 0.39, 'reset_in_seconds': 3 * 86400 + 5},
+                             'gemini-5h': {'remaining_fraction': 0.66, 'reset_in_seconds': 600},
+                             'claude-weekly': {'remaining_fraction': 0.0}})
+        claude = {'workspace': agy['workspace'], 'context_window': agy['context_window'],
+                  'rate_limits': {'five_hour': {'used_percentage': 34, 'resets_at': 0},
+                                  'seven_day': {'used_percentage': 61, 'resets_at': None}}}
+        out = self.run_script(agy).stdout
+        self.assertEqual(out, 'ai-usages · 5h 34% · 7d 61% ↻3d · ctx 42%\n'.replace('ai-usages', '\033[36mai-usages\033[0m')
+                         .replace('61%', '\033[33m61%\033[0m'))
+        if os.path.exists(STATUSLINE):
+            direct = subprocess.run([sys.executable, '-I', STATUSLINE], input=json.dumps(claude),
+                                    capture_output=True, text=True, timeout=30).stdout
+            # Claude's countdown comes from resets_at; strip it and compare the rest.
+            self.assertEqual(out.replace(' ↻3d', ''), direct.replace(' ↻now', ''))
+
+    def test_unknown_quota_and_bad_input(self):
+        self.assertEqual(self.run_script(agy_payload()).stdout, '\033[36mai-usages\033[0m · usage ? · ctx 42%\n')
+        weekly_only = agy_payload(**{'gemini-weekly': {'remaining_fraction': 1.0}})
+        self.assertIn('5h ? · 7d 0%', self.run_script(weekly_only).stdout)
+        result = self.run_script('not json')
+        self.assertEqual((result.returncode, result.stdout), (0, 'status: bad input\n'))
+
+    def test_saves_only_quota_numbers(self):
+        self.run_script(agy_payload(**{'gemini-weekly': {'remaining_fraction': 0.5, 'reset_time': '2026-12-13T07:03:50Z',
+                                                         'note': 'drop me'}}))
+        text = read(os.path.join(self.tmp.name, 'agy-statusline.json'))
+        self.assertNotIn('example.com', text)
+        self.assertNotIn('drop me', text)
+        self.assertEqual(json.loads(text)['quota'], {'gemini-weekly': {'remaining_fraction': 0.5,
+                                                                       'reset_time': '2026-12-13T07:03:50Z'}})
+
+
+CODEX_TOML = '''model = "m"
+
+[tui]
+screen_reader_detection_done = true
+status_line = ["five-hour-limit", "weekly-limit", "project-name"]  # mine
+status_line_use_colors = true
+
+[features]
+daemon_auto_start = false
+'''
+
+
+class InstallStatuslinesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        home = self.tmp.name
+        self.agy = os.path.join(home, '.gemini/antigravity-cli/settings.json')
+        os.makedirs(os.path.dirname(self.agy))
+        self.codex = os.path.join(home, '.codex/config.toml')
+        os.makedirs(os.path.dirname(self.codex))
+        patcher = mock.patch.dict(os.environ, {'HOME': home, 'AI_USAGES_STATE': os.path.join(home, 'state'),
+                                               'CODEX_HOME': os.path.dirname(self.codex)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def quiet(self, func):
+        with redirect_stdout(io.StringIO()) as out:
+            func(None)
+        return out.getvalue()
+
+    def test_install_and_uninstall_round_trip(self):
+        agy_original = {'model': 'x', 'statusLine': {'type': '', 'command': '', 'enabled': True}}
+        with open(self.agy, 'w') as handle:
+            json.dump(agy_original, handle)
+        with open(self.codex, 'w') as handle:
+            handle.write(CODEX_TOML)
+        self.quiet(cli.cmd_install_statuslines)
+        agy = read_json(self.agy)
+        self.assertEqual(agy['model'], 'x')
+        self.assertEqual(agy['statusLine']['type'], 'command')
+        self.assertTrue(agy['statusLine']['command'].endswith('agy_statusline.py'))
+        codex = read(self.codex)
+        self.assertIn('status_line = ["project-name", "five-hour-limit", "weekly-limit", "context-used"]\n', codex)
+        self.assertEqual(codex.replace(
+            'status_line = ["project-name", "five-hour-limit", "weekly-limit", "context-used"]',
+            'status_line = ["five-hour-limit", "weekly-limit", "project-name"]  # mine'), CODEX_TOML)
+        self.assertIn('already', self.quiet(cli.cmd_install_statuslines))
+        self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertEqual(read_json(self.agy), agy_original)
+        self.assertIn('status_line = ["five-hour-limit", "weekly-limit", "project-name"]\n', read(self.codex))
+
+    def test_leaves_other_agy_command_alone(self):
+        with open(self.agy, 'w') as handle:
+            json.dump({'statusLine': {'type': 'command', 'command': 'mine.sh'}}, handle)
+        with open(self.codex, 'w') as handle:
+            handle.write('model = "m"\n')
+        out = self.quiet(cli.cmd_install_statuslines)
+        self.assertIn('left alone', out)
+        self.assertIn('skipped', out)
+        self.assertEqual(read_json(self.agy)['statusLine']['command'], 'mine.sh')
+        self.assertEqual(read(self.codex), 'model = "m"\n')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,573 @@
+"""Read each tool's plan usage into one shape.
+
+A provider is a dict:
+    {'id', 'name', 'captured_at': epoch|None, 'windows': [window], 'note': str|None}
+and a window is
+    {'label', 'used': percent|None, 'resets_at': epoch|None}.
+`used` is the percent of the window already consumed, for every tool. A missing
+value stays None, never 0. Nothing besides these numbers is kept: prompts,
+history, paths and credentials are never read into the result.
+"""
+import datetime
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import time
+
+from .agy_statusline import window_of
+from .state import read_json
+
+
+def known(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def iso_epoch(text):
+    """Epoch seconds for an ISO-8601 time, or None."""
+    if not isinstance(text, str):
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.timestamp()
+
+
+def window_label(minutes):
+    if minutes == 10080:
+        return '7d'
+    if known(minutes) and minutes % 60 == 0:
+        return f'{int(minutes // 60)}h'
+    return f'{minutes}m' if known(minutes) else '?'
+
+
+def tool(name):
+    """A CLI's path: PATH first, then ~/.local/bin (absent from PATH under Termux:Boot)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    local = os.path.expanduser(f'~/.local/bin/{name}')
+    return local if os.path.exists(local) else name
+
+
+# Claude Code ---------------------------------------------------------------
+
+def claude(state):
+    """Usage saved by claude_tee.py from Claude Code's statusLine input."""
+    record = read_json(os.path.join(state, 'claude.json'))
+    provider = {'id': 'claude', 'name': 'CC', 'captured_at': None, 'windows': [], 'note': None}
+    if not isinstance(record, dict):
+        provider['note'] = 'no data yet: run a Claude Code turn'
+        return provider
+    provider['captured_at'] = record.get('captured_at') if known(record.get('captured_at')) else None
+    for key, label in (('five_hour', '5h'), ('seven_day', '7d')):
+        limit = record.get(key) if isinstance(record.get(key), dict) else {}
+        provider['windows'].append({
+            'label': label,
+            'used': limit.get('used_percentage') if known(limit.get('used_percentage')) else None,
+            'resets_at': limit.get('resets_at') if known(limit.get('resets_at')) else None,
+        })
+    return provider
+
+
+MONTHS = {name: number for number, name in enumerate(
+    ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'), 1)}
+USAGE_LINE = re.compile(r'^\s*Current (session|week \(all models\)):\s*(\d+(?:\.\d+)?)% used'
+                        r'(?:\s*·\s*resets\s+(.+?))?\s*$', re.MULTILINE | re.IGNORECASE)
+RESET = re.compile(r'^(?:(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2}),?\s+)?(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*'
+                   r'(?P<ampm>am|pm)\s*(?:\((?P<tz>[^)]*)\))?$', re.IGNORECASE)
+
+
+def claude_reset(text, now):
+    """Epoch for a /usage reset such as 'Dec 6, 11:49am (UTC)' or '4pm (UTC)'; None unless UTC."""
+    match = RESET.match(text.strip()) if isinstance(text, str) else None
+    if not match or (match['tz'] or 'UTC').strip().upper() not in ('UTC', 'ETC/UTC', 'GMT'):
+        return None
+    hour = int(match['hour']) % 12 + (12 if match['ampm'].lower() == 'pm' else 0)
+    minute = int(match['min'] or 0)
+    utc = datetime.timezone.utc
+    today = datetime.datetime.fromtimestamp(now, utc)
+    try:
+        if match['mon']:
+            month = MONTHS.get(match['mon'].title())
+            when = datetime.datetime(today.year, month, int(match['day']), hour, minute, tzinfo=utc)
+            if when.timestamp() < now - 86400:  # a December run showing a January reset
+                when = when.replace(year=today.year + 1)
+        else:
+            when = today.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if when.timestamp() < now - 60:
+                when += datetime.timedelta(days=1)
+    except (TypeError, ValueError):
+        return None
+    return when.timestamp()
+
+
+def claude_usage_windows(text, now):
+    """Windows from `claude -p /usage` output: session = 5h, week (all models) = 7d."""
+    windows = {}
+    for kind, used, reset in USAGE_LINE.findall(text):
+        label = '5h' if kind.lower() == 'session' else '7d'
+        windows[label] = {'label': label, 'used': float(used), 'resets_at': claude_reset(reset, now)}
+    return [windows[label] for label in ('5h', '7d') if label in windows]
+
+
+class Claude:
+    """Claude Code usage from the newer of two sources.
+
+    Status line: claude.json, saved by claude_tee.py whenever a session redraws it.
+    Live: `claude -p /usage --no-session-persistence` (no model turn, no transcript),
+    at most every `live_every` seconds (always on a forced refresh); 0 turns it off.
+    Claude runs with TZ=UTC so its reset times can be read without a time zone
+    database, and without this process's BUN_OPTIONS, whose relative --preload
+    only resolves from the directory the parent session started in.
+    """
+
+    def __init__(self, state, live_every=180, command=None, timeout=60):
+        self.state, self.live_every, self.timeout = state, live_every, timeout
+        self.command = list(command) if command else None
+        self.live_checked_at = None
+        self.live_provider = None
+        self.live_error = None
+
+    def run(self, now):
+        command = self.command or [tool('claude'), '-p', '/usage', '--no-session-persistence']
+        env = {key: value for key, value in os.environ.items() if key != 'BUN_OPTIONS'}
+        env['TZ'] = 'UTC'
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=self.timeout, env=env, cwd=self.state)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return None, f'claude /usage failed: {type(error).__name__}'
+        windows = claude_usage_windows(result.stdout, now)
+        if result.returncode != 0 or not windows:
+            return None, f'claude /usage gave no usage (exit {result.returncode})'
+        return windows, None
+
+    def collect(self, now, force=False):
+        if self.live_every and (force or self.live_checked_at is None
+                                or now - self.live_checked_at >= self.live_every):
+            self.live_checked_at = now
+            windows, self.live_error = self.run(now)
+            if windows:
+                self.live_provider = {'id': 'claude', 'name': 'CC', 'captured_at': now,
+                                      'windows': windows, 'note': None}
+        saved = claude(self.state)
+        live = self.live_provider
+        if live and (saved['captured_at'] is None or live['captured_at'] >= saved['captured_at']):
+            provider = dict(live)
+        elif saved['captured_at'] is None and self.live_error:
+            return dict(saved, note=self.live_error)
+        else:
+            provider = saved
+        if self.live_error and provider['windows']:
+            provider['note'] = self.live_error
+        return provider
+
+
+# Codex ---------------------------------------------------------------------
+
+BLOCK = 64 * 1024
+MARK = b'"rate_limits"'
+
+
+def codex_event(line):
+    """(timestamp, limit_id, windows) from one rollout JSONL line, or None."""
+    if MARK not in line:
+        return None
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    payload = record.get('payload')
+    limits = payload.get('rate_limits') if isinstance(payload, dict) else None
+    stamp = iso_epoch(record.get('timestamp'))
+    if not isinstance(limits, dict) or stamp is None:
+        return None
+    windows = []
+    for key in ('primary', 'secondary'):
+        limit = limits.get(key)
+        if not isinstance(limit, dict):
+            continue
+        windows.append({
+            'label': window_label(limit.get('window_minutes')),
+            'used': limit.get('used_percent') if known(limit.get('used_percent')) else None,
+            'resets_at': limit.get('resets_at') if known(limit.get('resets_at')) else None,
+        })
+    if not any(known(window['used']) for window in windows):
+        return None
+    limit_id = limits.get('limit_id') if isinstance(limits.get('limit_id'), str) else None
+    return stamp, limit_id, windows
+
+
+def complete_end(handle, size):
+    """Offset just past the file's last newline (0 if it has none)."""
+    position = size
+    while position > 0:
+        start = max(0, position - BLOCK)
+        handle.seek(start)
+        chunk = handle.read(position - start)
+        index = chunk.rfind(b'\n')
+        if index >= 0:
+            return start + index + 1
+        position = start
+    return 0
+
+
+PREFERRED = (None, 'codex')
+EXTRA_SCAN = 8 * 1024 * 1024
+
+
+def last_events(handle, end):
+    """The last rate-limit events before `end`, reading backwards in blocks.
+
+    Stops at the first event of the preferred bucket (`limit_id` "codex" or none);
+    other buckets found on the way are returned too. Past the first event found,
+    at most EXTRA_SCAN more bytes are read looking for a preferred one.
+    """
+    position, carry, found, first_at = end, b'', [], None
+    while position > 0:
+        start = max(0, position - BLOCK)
+        handle.seek(start)
+        data = handle.read(position - start) + carry
+        lines = data.split(b'\n')
+        carry = lines[0] if start > 0 else b''
+        for line in reversed(lines[1:] if start > 0 else lines):
+            event = codex_event(line)
+            if not event:
+                continue
+            found.append(event)
+            if event[1] in PREFERRED:
+                return found
+            if first_at is None:
+                first_at = start
+        position = start
+        if first_at is not None and first_at - position > EXTRA_SCAN:
+            break
+    return found
+
+
+def codex_live_events(result, now):
+    """Events from an `account/rateLimits/read` result: [(now, limit_id, windows)]."""
+    snapshots = result.get('rateLimitsByLimitId') if isinstance(result, dict) else None
+    if not isinstance(snapshots, dict) or not snapshots:
+        single = result.get('rateLimits') if isinstance(result, dict) else None
+        snapshots = {None: single} if isinstance(single, dict) else {}
+    events = []
+    for key, snapshot in snapshots.items():
+        if not isinstance(snapshot, dict):
+            continue
+        windows = []
+        for name in ('primary', 'secondary'):
+            limit = snapshot.get(name)
+            if not isinstance(limit, dict):
+                continue
+            windows.append({
+                'label': window_label(limit.get('windowDurationMins')),
+                'used': limit.get('usedPercent') if known(limit.get('usedPercent')) else None,
+                'resets_at': limit.get('resetsAt') if known(limit.get('resetsAt')) else None,
+            })
+        if any(known(window['used']) for window in windows):
+            limit_id = snapshot.get('limitId') if isinstance(snapshot.get('limitId'), str) else key
+            events.append((now, limit_id, windows))
+    return events
+
+
+def codex_rate_limits(command=None, timeout=30):
+    """(result, error): one `account/rateLimits/read` over the app server's stdio JSON-RPC.
+
+    Reads the account's current limits without starting a thread or a model turn.
+    """
+    command = list(command) if command else [tool('codex'), 'app-server']
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    except OSError as error:
+        return None, f'codex app-server failed: {type(error).__name__}'
+    try:
+        for message in ({'id': 0, 'method': 'initialize',
+                         'params': {'clientInfo': {'name': 'ai-usages', 'version': '0.1'}}},
+                        {'method': 'initialized'},
+                        {'id': 1, 'method': 'account/rateLimits/read', 'params': None}):
+            process.stdin.write(json.dumps(message) + '\n')
+        process.stdin.flush()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([process.stdout], [], [], max(0.0, min(1.0, deadline - time.monotonic())))
+            if not ready:
+                if process.poll() is not None:
+                    break
+                continue
+            line = process.stdout.readline()
+            if not line:
+                break
+            try:
+                reply = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(reply, dict) and reply.get('id') == 1:
+                if 'error' in reply:
+                    return None, 'codex rate-limit read refused'
+                return reply.get('result'), None
+        return None, 'codex app-server gave no rate limits'
+    except OSError as error:
+        return None, f'codex app-server failed: {type(error).__name__}'
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            process.wait(5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            process.wait()
+        for stream in (process.stdin, process.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+class Codex:
+    """Codex usage from the newest of two sources.
+
+    Live: `account/rateLimits/read` through `codex app-server`, at most every
+    `live_every` seconds (always on a forced refresh); 0 turns it off. Logs: the
+    rollout JSONL files, a backwards scan once per file, then only appended lines.
+    """
+
+    RECENT_DAYS = 8
+
+    def __init__(self, home=None, live_every=180, live=codex_rate_limits):
+        self.home = home or os.environ.get('CODEX_HOME') or os.path.expanduser('~/.codex')
+        self.live_every, self.live = live_every, live
+        self.live_checked_at = None
+        self.live_error = None
+        self.files = {}   # path -> (inode, offset of the first unread complete line)
+        self.events = {}  # limit_id -> newest (timestamp, limit_id, windows)
+        self.cold_done = False
+
+    def consider(self, event):
+        if event is None:
+            return
+        current = self.events.get(event[1])
+        if current is None or event[0] >= current[0]:
+            self.events[event[1]] = event
+
+    def recent_files(self, now):
+        sessions = os.path.join(self.home, 'sessions')
+        today = datetime.date.fromtimestamp(now)
+        paths = []
+        for days in range(self.RECENT_DAYS):
+            day = today - datetime.timedelta(days=days)
+            paths += glob.glob(os.path.join(sessions, f'{day:%Y}', f'{day:%m}', f'{day:%d}', 'rollout-*.jsonl'))
+        return paths
+
+    def follow(self, path):
+        try:
+            with open(path, 'rb') as handle:
+                stat = os.fstat(handle.fileno())
+                seen = self.files.get(path)
+                if seen and seen[0] == stat.st_ino and stat.st_size >= seen[1]:
+                    handle.seek(seen[1])
+                    data = handle.read(stat.st_size - seen[1])
+                    cut = data.rfind(b'\n') + 1
+                    for line in data[:cut].split(b'\n'):
+                        self.consider(codex_event(line))
+                    self.files[path] = (stat.st_ino, seen[1] + cut)
+                else:
+                    end = complete_end(handle, stat.st_size)
+                    for event in last_events(handle, end):
+                        self.consider(event)
+                    self.files[path] = (stat.st_ino, end)
+        except OSError:
+            self.files.pop(path, None)
+
+    def cold_scan(self):
+        """Newest-first over every rollout log, live then archived, until one has usage."""
+        paths = glob.glob(os.path.join(self.home, 'sessions', '**', 'rollout-*.jsonl'), recursive=True)
+        paths += glob.glob(os.path.join(self.home, 'archived_sessions', 'rollout-*.jsonl'))
+        dated = []
+        for path in paths:
+            try:
+                dated.append((os.stat(path).st_mtime, path))
+            except OSError:
+                pass
+        for _, path in sorted(dated, reverse=True):
+            try:
+                with open(path, 'rb') as handle:
+                    events = last_events(handle, complete_end(handle, os.fstat(handle.fileno()).st_size))
+            except OSError:
+                continue
+            for event in events:
+                self.consider(event)
+            if events:
+                return
+
+    def read_live(self, now, force):
+        if not self.live_every:
+            return
+        if not (force or self.live_checked_at is None or now - self.live_checked_at >= self.live_every):
+            return
+        self.live_checked_at = now
+        result, self.live_error = self.live()
+        for event in codex_live_events(result, now) if result is not None else []:
+            self.consider(event)
+
+    def collect(self, now, force=False):
+        self.read_live(now, force)
+        recent = self.recent_files(now)
+        for path in recent:
+            self.follow(path)
+        for path in set(self.files) - set(recent):
+            del self.files[path]
+        if not self.events and not self.cold_done:
+            self.cold_done = True
+            self.cold_scan()
+        provider = {'id': 'codex', 'name': 'CX', 'captured_at': None, 'windows': [], 'note': None}
+        event = self.events.get('codex') or max(self.events.values(), default=None, key=lambda e: e[0])
+        if event is None:
+            provider['note'] = 'no data yet: run a Codex turn'
+            return provider
+        provider['captured_at'], _, provider['windows'] = event
+        provider['note'] = self.live_error
+        return provider
+
+
+# Antigravity ---------------------------------------------------------------
+
+# Only the Gemini quota is shown; other groups (e.g. "Claude and GPT models") are skipped.
+AGY_GROUPS = {'Gemini Models': ('agy', 'AGY')}
+
+
+def agy_windows(text):
+    """Providers from `agy -p /usage` lines: group, window, percent REMAINING, reset time."""
+    providers = {}
+    for line in text.splitlines():
+        fields = [field.strip() for field in line.split('\t')]
+        if len(fields) != 4 or not fields[2].endswith('%'):
+            continue
+        group, label, remaining, reset = fields
+        try:
+            used = max(0.0, 100.0 - float(remaining[:-1]))
+        except ValueError:
+            continue
+        if group not in AGY_GROUPS:
+            continue
+        ident, name = AGY_GROUPS[group]
+        if 'Five Hour' in label:
+            short = '5h'
+        elif 'Weekly' in label:
+            short = '7d'
+        else:
+            short = label.replace(' Limit Remaining', '')
+        resets_at = iso_epoch(reset)
+        if resets_at is not None and resets_at < 86400:  # agy prints 1970 for a window not yet started
+            resets_at = None
+        provider = providers.setdefault(ident, {'id': ident, 'name': name, 'captured_at': None, 'windows': [], 'note': None})
+        provider['windows'].append({'label': short, 'used': used, 'resets_at': resets_at})
+    for provider in providers.values():
+        provider['windows'].sort(key=lambda w: {'5h': 0, '7d': 1}.get(w['label'], 2))
+    return list(providers.values())
+
+
+def agy_statusline_provider(record):
+    """The Gemini provider from <state>/agy-statusline.json (saved by agy_statusline.py), or None."""
+    if not isinstance(record, dict) or not known(record.get('captured_at')) or not isinstance(record.get('quota'), dict):
+        return None
+    captured = record['captured_at']
+    windows = []
+    for bucket_id, bucket in record['quota'].items():
+        if not isinstance(bucket, dict) or 'gemini' not in str(bucket_id).lower() or bucket.get('disabled') is True:
+            continue
+        label, fraction = window_of(str(bucket_id)), bucket.get('remaining_fraction')
+        if label is None or not known(fraction):
+            continue
+        left = bucket.get('reset_in_seconds')
+        windows.append({'label': label, 'used': max(0.0, min(100.0, (1 - fraction) * 100)),
+                        'resets_at': captured + left if known(left) and left > 0 else None})
+    if not windows:
+        return None
+    windows.sort(key=lambda w: {'5h': 0, '7d': 1}.get(w['label'], 2))
+    return {'id': 'agy', 'name': 'AGY', 'captured_at': captured, 'windows': windows, 'note': None}
+
+
+class Antigravity:
+    """Antigravity's Gemini usage, from the cheapest fresh source.
+
+    While an agy session runs, its status line saves the quota (agy-statusline.json);
+    that is used when it is at most `every` seconds old. Otherwise `agy -p /usage`
+    runs, at most every `every` seconds. A forced refresh always runs agy. The last
+    good answer is kept when a run fails.
+    """
+
+    def __init__(self, every=180, command=None, timeout=60, state=None):
+        self.every, self.timeout, self.state = every, timeout, state
+        self.command = list(command) if command else None
+        self.checked_at = None
+        self.providers = []
+        self.error = None
+
+    def run(self):
+        env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE='true')
+        try:
+            result = subprocess.run(self.command or [tool('agy'), '-p', '/usage'], stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=self.timeout, env=env)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return None, f'agy failed: {type(error).__name__}'
+        providers = agy_windows(result.stdout)
+        if result.returncode != 0 or not providers:
+            return None, f'agy /usage gave no usage (exit {result.returncode})'
+        return providers, None
+
+    def from_statusline(self, now):
+        if not self.state:
+            return None
+        provider = agy_statusline_provider(read_json(os.path.join(self.state, 'agy-statusline.json')))
+        if provider is None or not 0 <= now - provider['captured_at'] <= self.every:
+            return None
+        return provider
+
+    def collect(self, now, force=False):
+        fresh = None if force else self.from_statusline(now)
+        if fresh is not None:
+            current = self.providers[0]['captured_at'] if self.providers else None
+            if current is None or fresh['captured_at'] >= current:
+                self.providers, self.error = [fresh], None
+        elif force or self.checked_at is None or now - self.checked_at >= self.every:
+            self.checked_at = now
+            providers, self.error = self.run()
+            if providers:
+                for provider in providers:
+                    provider['captured_at'] = now
+                self.providers = providers
+        if not self.providers:
+            return [{'id': 'agy', 'name': 'AGY', 'captured_at': None, 'windows': [],
+                     'note': self.error or 'no data yet'}]
+        if self.error:
+            return [dict(provider, note=self.error) for provider in self.providers]
+        return self.providers
+
+
+class Collector:
+    def __init__(self, state, codex_home=None, agy=None):
+        self.state = state
+        self.claude = Claude(state)
+        self.codex = Codex(codex_home)
+        self.agy = agy or Antigravity(state=state)
+
+    def collect(self, now=None, force=False):
+        now = time.time() if now is None else now
+        return [self.claude.collect(now, force), self.codex.collect(now, force)] + self.agy.collect(now, force)
