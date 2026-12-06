@@ -32,12 +32,15 @@ Prompts, history and credential files are never read.
 Needs the Termux:API app and `pkg install termux-api`.
 
 ```sh
-ln -s ~/src/personal/ai-usages/ai-usages ~/.local/bin/ai-usages
+ln -s ~/src/personal/termux-ai-usages/ai-usages ~/.local/bin/ai-usages
 ai-usages status                # print once
 ai-usages install-claude-hook   # wrap Claude's statusLine (backup: settings.json.bak-ai-usages)
-ai-usages start                 # background loop + termux-wake-lock
+ai-usages start                 # background loop
 ai-usages stop
 ```
+
+The loop takes no wake lock: it pauses while the phone sleeps and updates as
+soon as it wakes, so the notification is current whenever you look at it.
 
 Before upgrading an older checkout with a running notifier, stop it with that
 checkout's `ai-usages stop` and start it again after upgrading.

@@ -2,7 +2,7 @@
 
     ai-usages status                 print the current usage once
     ai-usages run                    keep the notification updated (foreground)
-    ai-usages start | stop           run it in the background (with a wake lock) | stop it
+    ai-usages start | stop           run it in the background | stop it
     ai-usages install-claude-hook    save Claude usage from its statusLine (reversible)
     ai-usages uninstall-claude-hook  restore the original statusLine
     ai-usages install-statuslines    agy: same status line format as Claude; Codex: same item order
@@ -100,9 +100,10 @@ def run_locked(args, state):
     collector = Collector(state)
     collector.agy.every = collector.codex.live_every = collector.claude.live_every = args.poll_interval
     last, force = None, True
+    # No wake lock: the loop pauses while the device sleeps, and the wall-clock
+    # deadline below makes it update as soon as the device wakes.
     with publish_pid(state):
         try:
-            notify.wake(True)
             while True:
                 try:
                     last = tick(collector, state, last, force, refresh_command)
@@ -121,10 +122,7 @@ def run_locked(args, state):
             pass
         finally:
             stopping = True
-            try:
-                notify.remove()
-            finally:
-                notify.wake(False)
+            notify.remove()
     return 0
 
 
@@ -166,13 +164,13 @@ def running_pid(state):
     return owner[0] if owner else None
 
 
-STOP_TIMEOUT = 2 * notify.CLEANUP_TIMEOUT + CODEX_EXIT_TIMEOUT + 2
+STOP_TIMEOUT = notify.CLEANUP_TIMEOUT + CODEX_EXIT_TIMEOUT + 2
 LOCK_RETRY = 0.1
 
 
 def acquire_run_lock(state, handle):
-    # A stop with no running daemon can briefly hold the lifetime lock to recover the wake lock.
-    deadline = time.monotonic() + notify.CLEANUP_TIMEOUT + 1
+    # A lock_held probe from start or stop holds the lifetime lock shared for an instant.
+    deadline = time.monotonic() + 1
     while True:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -256,16 +254,9 @@ def cmd_start(args):
 
 def cmd_stop(args):
     state = state_dir()
-    with open(os.path.join(state, 'run.lock'), 'a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            pass
-        else:
-            notify.wake(False)  # recover a leaked wake lock while excluding a replacement
-            print('not running')
-            return 0
-
+    if not lock_held(state):
+        print('not running')
+        return 0
     deadline = time.monotonic() + STOP_TIMEOUT
     signaled = None
     signaler = pidfd_signaler()
