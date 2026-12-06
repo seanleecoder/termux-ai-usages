@@ -1,15 +1,19 @@
 import argparse
+import fcntl
 import io
 import json
 import os
+import select
 import shlex
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -101,9 +105,46 @@ class ClaudeTeeTest(TempState):
             return {'used': used, 'resets_at': resets_at, 'captured_at': captured_at}
         merge = claude_tee.merge_window
         self.assertEqual(merge(None, r(5, None, NOW))['used'], 5)
-        self.assertEqual(merge(r(80, NOW + 600, NOW), r(0, None, NOW + 9))['used'], 0)  # no reset time: newer
+        self.assertEqual(merge(r(80, NOW + 600, NOW), r(0, None, NOW + 9))['used'], 80)
+        self.assertEqual(merge(r(20, NOW + 600, NOW), r(30, None, NOW + 9)), r(30, NOW + 600, NOW + 9))
+        self.assertEqual(merge(r(80, NOW + 600, NOW), r(0, None, NOW + 601))['used'], 0)
         self.assertEqual(merge(r(16, NOW + 600, NOW + 9), r(10, NOW + 1800, NOW + 60))['used'], 16)  # one window
         self.assertEqual(merge(r(90, NOW + 600, NOW + 60), r(1, NOW + 600 + 5 * 3600, NOW))['used'], 1)  # newer window
+
+    def test_concurrent_saves_merge_both_windows(self):
+        merging = threading.Event()
+        contended = threading.Event()
+        resume = threading.Event()
+        real_merge, real_flock = claude_tee.merge, fcntl.flock
+
+        def merge(old, new):
+            if new['five_hour']:
+                merging.set()
+                if not resume.wait(2):
+                    raise TimeoutError('first writer was not released')
+            return real_merge(old, new)
+
+        def flock(handle, operation):
+            try:
+                return real_flock(handle, operation)
+            except BlockingIOError:
+                contended.set()
+                raise
+
+        weekly = json.dumps({'rate_limits': {'seven_day': {'used_percentage': 40}}})
+        with ThreadPoolExecutor(2) as pool, mock.patch.object(claude_tee, 'merge', side_effect=merge), \
+                mock.patch.object(fcntl, 'flock', side_effect=flock), mock.patch.object(claude_tee, 'CACHE_LOCK_TIMEOUT', 2):
+            first = pool.submit(claude_tee.save, self.limits(30, NOW + 600), NOW)
+            try:
+                self.assertTrue(merging.wait(2))
+                second = pool.submit(claude_tee.save, weekly, NOW + 1)
+                self.assertTrue(contended.wait(2))
+            finally:
+                resume.set()
+            first.result(timeout=2)
+            second.result(timeout=2)
+        cache = read_json(os.path.join(self.state, 'claude.json'))
+        self.assertEqual([cache[name]['used_percentage'] for name in claude_tee.WINDOWS], [30, 40])
 
     @unittest.skipUnless(os.path.exists(STATUSLINE), 'claude-statusline.py not present')
     def test_output_identical_to_original_statusline(self):
@@ -167,6 +208,18 @@ class ClaudeLiveTest(TempState):
         self.assertIsNone(collectors.claude_reset('Dec 31, 4pm (Europe/Berlin)', now))
         self.assertIsNone(collectors.claude_reset('soon', now))
 
+    def test_hour_only_reset_keeps_precise_same_window_time(self):
+        now = collectors.iso_epoch('2026-12-06T16:05:00Z')
+        reset = collectors.iso_epoch('2026-12-06T16:45:00Z')
+        for text in ('4pm (UTC)', 'Dec 6, 4pm (UTC)'):
+            self.assertIsNone(collectors.claude_reset(text, now))
+        live = collectors.Claude(self.state, command=self.fake_claude('Current session: 11% used · resets 4pm (UTC)'))
+        window = live.collect(now)['windows'][0]
+        self.assertEqual((window['used'], window['resets_at']), (11, None))
+        claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 20, 'resets_at': reset}}}), now + 30)
+        window = live.collect(now + 31)['windows'][0]
+        self.assertEqual((window['used'], window['resets_at']), (20, reset))
+
     def fake_claude(self, text, code=0):
         script = os.path.join(self.tmp.name, 'fake_claude.py')
         with open(script, 'w') as handle:
@@ -197,6 +250,8 @@ class ClaudeLiveTest(TempState):
     def test_stale_redraw_does_not_beat_live_read(self):
         live = collectors.Claude(self.state, command=self.fake_claude(USAGE_TEXT))
         resets = live.collect(NOW)['windows'][0]['resets_at']  # live: 5h 16%
+        claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 9}}}), NOW + 10)
+        self.assertEqual(live.collect(NOW + 15)['windows'][0]['used'], 16)
         claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 10, 'resets_at': resets + 30}}}),
                         NOW + 30)
         provider = live.collect(NOW + 60)
@@ -204,6 +259,32 @@ class ClaudeLiveTest(TempState):
         claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 4, 'resets_at': resets + 5 * 3600}}}),
                         NOW + 90)
         self.assertEqual(live.collect(NOW + 120)['windows'][0]['used'], 4)  # a later window wins
+
+    def test_no_reset_redraw_can_take_over_when_live_read_expires(self):
+        live = collectors.Claude(self.state)
+        with mock.patch.object(live, 'run', side_effect=[
+                ([{'label': '5h', 'used': 45, 'resets_at': None}], None),
+                (None, 'live read failed')]):
+            self.assertEqual(live.collect(NOW)['windows'][0]['used'], 45)
+            claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 20}}}), NOW + 5)
+            self.assertEqual(live.collect(NOW + 10)['windows'][0]['used'], 45)
+            self.assertEqual(live.collect(NOW + live.live_every)['windows'][0]['used'], 20)
+
+    def test_partial_live_read_keeps_weekly_age_until_confirmed(self):
+        reset = NOW + 86400
+        claude_tee.save(json.dumps({'rate_limits': {'seven_day': {'used_percentage': 96.4, 'resets_at': reset}}}),
+                        NOW - 2 * 86400)
+        live = collectors.Claude(self.state)
+        short = {'label': '5h', 'used': 11, 'resets_at': NOW + 1800}
+        weekly = {'label': '7d', 'used': 96, 'resets_at': reset}
+        with mock.patch.object(live, 'run', side_effect=[([short], None), ([short, weekly], None), ([short], None)]):
+            provider = live.collect(NOW)
+            self.assertEqual(notify.line(provider, NOW), 'CC: 5h 11% ↻30m · 7d 96%⚠ ↻1d (2d old)')
+            provider = live.collect(NOW + 60, force=True)
+            self.assertNotIn('old)', notify.line(provider, NOW + 60))
+            self.assertEqual([w['captured_at'] for w in provider['windows']], [NOW + 60, NOW + 60])
+            provider = live.collect(NOW + 120, force=True)
+            self.assertEqual([w['captured_at'] for w in provider['windows']], [NOW + 120, NOW + 60])
 
     def test_live_failure_keeps_statusline_with_note(self):
         claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 20}}}), NOW)
@@ -445,8 +526,7 @@ class AntigravityStatuslineTest(TempState):
 
     def agy(self):
         agy = collectors.Antigravity(every=180, state=self.state)
-        run = mock.patch.object(agy, 'run', return_value=(collectors.agy_windows(AGY_OUTPUT), None)).start()
-        self.addCleanup(mock.patch.stopall)
+        run = self.enterContext(mock.patch.object(agy, 'run', return_value=(collectors.agy_windows(AGY_OUTPUT), None)))
         return agy, run
 
     def test_fresh_statusline_skips_agy(self):
@@ -534,8 +614,8 @@ class NotifyTest(unittest.TestCase):
             self.assertTrue(notify.post('t', 'c'))
 
     def test_hung_termux_api_times_out(self):
-        fake = os.path.join(tempfile.mkdtemp(), 'termux-notification')
-        self.addCleanup(lambda: os.unlink(fake))
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        fake = os.path.join(tmp, 'termux-notification')
         with open(fake, 'w') as handle:
             handle.write(f'#!{sys.executable}\nimport time\ntime.sleep(30)\n')
         os.chmod(fake, 0o700)
@@ -568,21 +648,19 @@ class RunLoopTest(TempState):
 
         collector = mock.Mock()
         collector.collect.side_effect = collect or (lambda *a, **k: self.PROVIDERS)
-        mocks = {
-            'post': mock.patch.object(notify, 'post', side_effect=post or (lambda *a, **k: True)).start(),
-            'remove': mock.patch.object(notify, 'remove', side_effect=remove).start(),
-            'wake': mock.patch.object(notify, 'wake').start(),
-        }
-        mock.patch.object(notify, 'available', return_value=available).start()
-        mock.patch.object(cli, 'Collector', return_value=collector).start()
-        mock.patch.object(cli, 'tick', side_effect=tick).start()
-        mock.patch.object(cli.time, 'time', side_effect=lambda: clock[0]).start()
-        mock.patch.object(cli.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)).start()
-        mock.patch.object(cli.signal, 'signal').start()
-        self.addCleanup(mock.patch.stopall)
-        with redirect_stderr(io.StringIO()) as err:
+        with ExitStack() as patches, redirect_stderr(io.StringIO()) as err:
+            mocks = {
+                'post': patches.enter_context(mock.patch.object(notify, 'post', side_effect=post or (lambda *a, **k: True))),
+                'remove': patches.enter_context(mock.patch.object(notify, 'remove', side_effect=remove)),
+                'wake': patches.enter_context(mock.patch.object(notify, 'wake')),
+            }
+            patches.enter_context(mock.patch.object(notify, 'available', return_value=available))
+            patches.enter_context(mock.patch.object(cli, 'Collector', return_value=collector))
+            patches.enter_context(mock.patch.object(cli, 'tick', side_effect=tick))
+            patches.enter_context(mock.patch.object(cli.time, 'time', side_effect=lambda: clock[0]))
+            patches.enter_context(mock.patch.object(cli.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)))
+            patches.enter_context(mock.patch.object(cli.signal, 'signal'))
             code = cli.cmd_run(argparse.Namespace(interval=30, poll_interval=180))
-        mock.patch.stopall()
         return code, mocks, err.getvalue()
 
     def test_failed_post_is_retried(self):
@@ -607,39 +685,79 @@ class RunLoopTest(TempState):
         self.assertFalse(os.path.exists(os.path.join(self.state, 'run.pid')))
 
     def test_wake_lock_follows_the_loop(self):
-        _, mocks, _ = self.run_loop(1)
-        self.assertEqual(mocks['wake'].call_args_list, [mock.call(True), mock.call(False)])
-        code, mocks, _ = self.run_loop(1, available=False)
+        with tempfile.TemporaryDirectory() as fallback, open(os.path.join(fallback, 'run.lock'), 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.dict(os.environ, {'AI_USAGES_STATE': fallback}):
+                patcher = mock.patch.dict(os.environ, {'AI_USAGES_STATE': self.state})
+                patcher.start()
+                try:
+                    _, mocks, _ = self.run_loop(1)
+                    self.assertEqual(mocks['wake'].call_args_list, [mock.call(True), mock.call(False)])
+                    self.assertEqual(os.environ['AI_USAGES_STATE'], self.state)
+                    code, mocks, err = self.run_loop(1, available=False)
+                finally:
+                    patcher.stop()
         self.assertEqual(code, 1)
+        self.assertIn('termux-notification not found', err)
         mocks['wake'].assert_not_called()
 
 
 DAEMON = """import fcntl, os, signal, sys, time
-state, delay = sys.argv[1], float(sys.argv[2])
-lock = open(os.path.join(state, 'run.lock'), 'a')
-fcntl.flock(lock, fcntl.LOCK_EX)
-open(os.path.join(state, 'run.pid'), 'w').write(f'{os.getpid()}\\n')
-if delay < 0:
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-else:
-    signal.signal(signal.SIGTERM, lambda *a: (time.sleep(delay), sys.exit(0)))
-print('ready', flush=True)
-time.sleep(60)
+sys.path.insert(0, sys.argv[1])
+from ai_usages import __main__ as cli
+state, delay, wait_to_publish = sys.argv[2], float(sys.argv[3]), sys.argv[4] == 'True'
+with open(os.path.join(state, 'run.lock'), 'a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if delay < 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    else:
+        signal.signal(signal.SIGTERM, lambda *a: (time.sleep(delay), sys.exit(0)))
+    if wait_to_publish:
+        print('starting', flush=True)
+        sys.stdin.readline()
+    with cli.publish_pid(state):
+        print('ready', flush=True)
+        time.sleep(60)
+"""
+
+RUN_DAEMON = """import sys
+sys.path.insert(0, sys.argv[1])
+from ai_usages import __main__ as cli
+cli.notify.CLEANUP_TIMEOUT = 0.2
+wake = cli.notify.wake
+def ready(on):
+    wake(on)
+    if on:
+        print('ready', flush=True)
+cli.notify.wake = ready
+sys.exit(cli.main(['run', '--poll-interval', '0']))
 """
 
 
 class StartStopTest(TempState):
     def setUp(self):
         super().setUp()
-        self.wake = mock.patch.object(notify, 'wake').start()  # never touch the real wake lock
-        self.addCleanup(mock.patch.stopall)
+        self.wake = self.enterContext(mock.patch.object(notify, 'wake'))  # never touch the real wake lock
 
-    def daemon(self, delay):
-        child = subprocess.Popen([sys.executable, '-I', '-B', '-c', DAEMON, self.state, str(delay)],
-                                 stdout=subprocess.PIPE, text=True)
-        self.addCleanup(lambda: (child.poll() is None and child.kill(), child.wait(), child.stdout.close()))
-        self.assertEqual(child.stdout.readline().strip(), 'ready')
+    def spawn(self, script, args, ready='ready', env=None):
+        child = subprocess.Popen([sys.executable, '-I', '-B', '-c', script, os.path.join(ROOT, 'src'), *args],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+
+        def cleanup():
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+            child.stdin.close()
+            child.stdout.close()
+
+        self.addCleanup(cleanup)
+        self.assertTrue(select.select([child.stdout], [], [], 5)[0], 'daemon did not start')
+        self.assertEqual(child.stdout.readline().strip(), ready)
         return child
+
+    def daemon(self, delay, wait_to_publish=False):
+        return self.spawn(DAEMON, [self.state, str(delay), str(wait_to_publish)],
+                          'starting' if wait_to_publish else 'ready')
 
     def quiet(self, func):
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
@@ -651,6 +769,7 @@ class StartStopTest(TempState):
             handle.write(f'{os.getpid()}\n')  # alive, same uid, but not the loop
         self.assertIsNone(cli.running_pid(self.state))
         with mock.patch.object(cli.os, 'kill') as kill:
+            self.wake.side_effect = lambda _: self.assertTrue(cli.lock_held(self.state))
             self.assertEqual(self.quiet(cli.cmd_stop), (0, 'not running\n'))
         kill.assert_not_called()
         self.wake.assert_called_once_with(False)  # a leaked wake lock is still released
@@ -661,11 +780,82 @@ class StartStopTest(TempState):
         self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
         self.assertFalse(cli.lock_held(self.state))
         self.assertEqual(child.wait(5), 0)
+        self.wake.assert_not_called()
 
     def test_stop_reports_a_loop_that_does_not_exit(self):
         self.daemon(-1)
         with mock.patch.object(cli, 'STOP_TIMEOUT', 0.5):
             self.assertEqual(self.quiet(cli.cmd_stop)[0], 1)
+
+    def test_stop_waits_for_locked_pid_instead_of_signaling_stale_pid(self):
+        with open(os.path.join(self.state, 'run.pid'), 'w') as handle:
+            handle.write(f'{os.getpid()}\n')
+        child = self.daemon(0, wait_to_publish=True)
+        self.assertIsNone(cli.running_pid(self.state))
+        find_owner, send_signal = cli.running_owner, os.kill
+        released = False
+
+        def owner(state):
+            nonlocal released
+            found = find_owner(state)
+            if not released:
+                self.assertIsNone(found)
+                child.stdin.write('\n')
+                child.stdin.flush()
+                released = True
+            return found
+
+        def kill(pid, signum):
+            self.assertEqual(pid, child.pid)
+            send_signal(pid, signum)
+
+        with mock.patch.object(cli, 'running_owner', side_effect=owner), \
+                mock.patch.object(cli, 'pidfd_signaler', return_value=None), \
+                mock.patch.object(cli.os, 'kill', side_effect=kill) as signal_call:
+            self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
+        signal_call.assert_called_once_with(child.pid, signal.SIGTERM)
+        self.assertEqual(child.wait(5), 0)
+
+    def test_stop_does_not_unlock_or_signal_the_replacement(self):
+        original = self.daemon(0)
+        signal_owner = cli.stop_owner
+        replacement = None
+
+        def replace_daemon(state, owner, signaler):
+            nonlocal replacement
+            self.assertEqual(owner[0], original.pid)
+            self.assertTrue(signal_owner(state, owner, signaler))
+            self.assertEqual(original.wait(5), 0)
+            replacement = self.daemon(-1)
+            return True
+
+        with mock.patch.object(cli, 'stop_owner', side_effect=replace_daemon) as stop:
+            self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
+        self.assertEqual(stop.call_count, 1)
+        self.assertEqual(cli.running_pid(self.state), replacement.pid)
+        self.wake.assert_not_called()
+
+    def test_stop_allows_hung_cleanup_to_finish(self):
+        markers = os.path.join(self.tmp.name, 'cleanup')
+        for name in ('termux-notification', 'termux-notification-remove', 'termux-wake-unlock'):
+            path = os.path.join(self.tmp.name, name)
+            with open(path, 'w') as handle:
+                handle.write(f'#!{sys.executable}\n')
+                if name != 'termux-notification':
+                    handle.write(f'import time\nwith open({markers!r}, "a") as out:\n'
+                                 f'    print({name!r}, file=out)\ntime.sleep(30)\n')
+            os.chmod(path, 0o700)
+
+        self.assertGreater(cli.STOP_TIMEOUT, 2 * notify.CLEANUP_TIMEOUT + collectors.CODEX_EXIT_TIMEOUT)
+        env = dict(os.environ, PATH=self.tmp.name, CODEX_HOME=self.tmp.name)
+        daemon = self.spawn(RUN_DAEMON, [], env=env)
+        with mock.patch.object(cli, 'STOP_TIMEOUT', 2):
+            self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
+        self.assertEqual(daemon.wait(5), 0)
+        with open(markers) as handle:
+            self.assertEqual(handle.read().splitlines(), ['termux-notification-remove', 'termux-wake-unlock'])
+        self.assertFalse(cli.lock_held(self.state))
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'run.pid')))
 
 
 class HookInstallTest(TempState):
@@ -710,6 +900,20 @@ class HookInstallTest(TempState):
         for other in ('python3 /x/sl.py', 'python3 -u /x/sl.py', 'python /x/sl.py', 'python3 -I ~/sl.py',
                       'python3 -B /x/sl.py'):
             self.assertIn(f'--command {shlex.quote(other)}', cli.wrapped_command({'command': other}), other)
+
+    def test_wrapped_isolated_script_keeps_bytecode_flag(self):
+        script = os.path.join(self.tmp.name, 'sl.py')
+        with open(script, 'w') as handle:
+            handle.write('import sys\nprint(sys.dont_write_bytecode)\n')
+        for flags, result in (('-I', 'False\n'), ('-IB', 'True\n'), ('-B -I', 'True\n')):
+            with self.subTest(flags=flags):
+                original = f'python3 {flags} {shlex.quote(script)}'
+                wrapped = cli.wrapped_command({'command': original})
+                for command in (original, wrapped):
+                    args = shlex.split(command)
+                    run = subprocess.run([sys.executable, *args[1:]], input='{}', text=True,
+                                         capture_output=True, check=True, timeout=5)
+                    self.assertEqual(run.stdout, result)
 
     def test_symlinked_settings_stay_a_link(self):
         real = os.path.join(self.tmp.name, 'dotfiles', 'settings.json')

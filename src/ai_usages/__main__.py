@@ -9,6 +9,7 @@
     ai-usages uninstall-statuslines  restore both
 """
 import argparse
+import errno
 import fcntl
 import json
 import os
@@ -22,9 +23,10 @@ import tempfile
 import time
 import tomllib
 import traceback
+from contextlib import contextmanager, suppress
 
 from . import notify
-from .collectors import Collector
+from .collectors import CODEX_EXIT_TIMEOUT, Collector
 from .state import read_json, state_dir, write_json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -52,24 +54,44 @@ def tick(collector, state, last, force, refresh_command):
     return last  # unchanged, or the post failed: the next tick retries
 
 
+@contextmanager
+def publish_pid(state):
+    """Publish a PID file whose inode is locked until the daemon finishes cleanup."""
+    path = os.path.join(state, 'run.pid')
+    with tempfile.NamedTemporaryFile(mode='w', dir=state, prefix='.tmp-pid-', delete=False) as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            handle.write(f'{os.getpid()}\n')
+            handle.flush()
+            os.replace(handle.name, path)
+            yield
+        finally:
+            with suppress(OSError):
+                os.unlink(handle.name)
+            with suppress(OSError):
+                os.unlink(path)
+
+
 def cmd_run(args):
     state = state_dir()
-    lock = open(os.path.join(state, 'run.lock'), 'a')
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        lock.close()
-        print('ai-usages is already running', file=sys.stderr)
-        return 1
-    if not notify.available():
-        lock.close()
-        print('termux-notification not found: pkg install termux-api (and the Termux:API app)', file=sys.stderr)
-        return 1
-    with open(os.path.join(state, 'run.pid'), 'w') as handle:
-        handle.write(f'{os.getpid()}\n')
+    with open(os.path.join(state, 'run.lock'), 'a') as lock:
+        if not acquire_run_lock(state, lock):
+            print('ai-usages is already running or busy starting or stopping', file=sys.stderr)
+            return 1
+        if not notify.available():
+            print('termux-notification not found: pkg install termux-api (and the Termux:API app)', file=sys.stderr)
+            return 1
+        return run_locked(args, state)
+
+
+def run_locked(args, state):
+    stopping = False
 
     def stop(signum, frame):
-        raise SystemExit(0)
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, stop)
@@ -78,36 +100,31 @@ def cmd_run(args):
     collector = Collector(state)
     collector.agy.every = collector.codex.live_every = collector.claude.live_every = args.poll_interval
     last, force = None, True
-    try:
-        notify.wake(True)
-        while True:
-            try:
-                last = tick(collector, state, last, force, refresh_command)
-            except Exception:
-                traceback.print_exc()
-                sys.stderr.flush()
-            force = False
-            deadline = time.time() + args.interval
-            while time.time() < deadline:
-                if os.path.exists(refresh):
-                    os.unlink(refresh)
-                    force = True
-                    break
-                time.sleep(1)
-    except KeyboardInterrupt:
-        pass
-    finally:
+    with publish_pid(state):
         try:
-            notify.remove()
-        finally:
-            try:
-                notify.wake(False)
-            finally:
+            notify.wake(True)
+            while True:
                 try:
-                    os.unlink(os.path.join(state, 'run.pid'))
-                except OSError:
-                    pass
-                lock.close()
+                    last = tick(collector, state, last, force, refresh_command)
+                except Exception:
+                    traceback.print_exc()
+                    sys.stderr.flush()
+                force = False
+                deadline = time.time() + args.interval
+                while time.time() < deadline:
+                    if os.path.exists(refresh):
+                        os.unlink(refresh)
+                        force = True
+                        break
+                    time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stopping = True
+            try:
+                notify.remove()
+            finally:
+                notify.wake(False)
     return 0
 
 
@@ -115,34 +132,119 @@ def lock_held(state):
     """True while a `run` loop holds run.lock (the pid file alone can be stale)."""
     try:
         handle = open(os.path.join(state, 'run.lock'))
-    except OSError:
+    except FileNotFoundError:
         return False
     with handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             return True
-        fcntl.flock(handle, fcntl.LOCK_UN)
         return False
 
 
-def running_pid(state):
-    """The running loop's pid, or None when no loop holds run.lock."""
+def running_owner(state):
+    """Return the PID and file identity of the published, locked daemon record."""
     if not lock_held(state):
         return None
+    path = os.path.join(state, 'run.pid')
     try:
-        with open(os.path.join(state, 'run.pid')) as handle:
-            return int(handle.read().strip())
+        with open(path, encoding='ascii') as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pid = int(handle.read())
+                info = os.fstat(handle.fileno())
+                if 0 < pid <= 2**31 - 1 and os.path.samestat(info, os.stat(path)):
+                    return pid, info.st_dev, info.st_ino
     except (OSError, ValueError):
+        pass
+    return None
+
+
+def running_pid(state):
+    owner = running_owner(state)
+    return owner[0] if owner else None
+
+
+STOP_TIMEOUT = 2 * notify.CLEANUP_TIMEOUT + CODEX_EXIT_TIMEOUT + 2
+LOCK_RETRY = 0.1
+
+
+def acquire_run_lock(state, handle):
+    # A stop with no running daemon can briefly hold the lifetime lock to recover the wake lock.
+    deadline = time.monotonic() + notify.CLEANUP_TIMEOUT + 1
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if running_pid(state) is not None or time.monotonic() >= deadline:
+                return False
+        time.sleep(LOCK_RETRY)
+
+
+def pidfd_signaler():
+    """Return a PID descriptor opener and SIGTERM sender, if the platform exposes them."""
+    if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
+        return os.pidfd_open, lambda fd: signal.pidfd_send_signal(fd, signal.SIGTERM)
+    if sys.platform != 'android':
         return None
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        open_pid = libc.pidfd_open
+        send_signal = libc.pidfd_send_signal
+    except (ImportError, OSError, AttributeError):
+        return None
+    open_pid.argtypes = (ctypes.c_int, ctypes.c_uint)
+    open_pid.restype = ctypes.c_int
+    send_signal.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)
+    send_signal.restype = ctypes.c_int
+
+    def checked(function, *args):
+        result = function(*args)
+        if result < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return result
+
+    return (lambda pid: checked(open_pid, pid, 0),
+            lambda fd: checked(send_signal, fd, signal.SIGTERM, None, 0))
 
 
-STOP_TIMEOUT = 10
+def stop_owner(state, owner, signaler):
+    """Signal a publication only while it still identifies the locked daemon."""
+    pid = owner[0]
+    fd = None
+    try:
+        if signaler is not None:
+            open_pid, send_signal = signaler
+            try:
+                fd = open_pid(pid)
+            except OSError as error:
+                if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
+                    raise
+        if running_owner(state) != owner:
+            return False
+        if fd is not None:
+            send_signal(fd)
+        else:
+            os.kill(pid, signal.SIGTERM)
+        return True
+    except ProcessLookupError:
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def cmd_start(args):
     state = state_dir()
     if lock_held(state):
+        if running_pid(state) is None:
+            print('ai-usages is busy starting or stopping', file=sys.stderr)
+            return 1
         print('already running')
         return 0
     with open(os.path.join(state, 'run.log'), 'a') as log:
@@ -154,22 +256,34 @@ def cmd_start(args):
 
 def cmd_stop(args):
     state = state_dir()
-    pid = running_pid(state)
-    if not pid:
-        notify.wake(False)  # releases a wake lock left by a loop that was killed outright
-        print('not running')
-        return 0
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
+    with open(os.path.join(state, 'run.lock'), 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            notify.wake(False)  # recover a leaked wake lock while excluding a replacement
+            print('not running')
+            return 0
+
     deadline = time.monotonic() + STOP_TIMEOUT
+    signaled = None
+    signaler = pidfd_signaler()
     while lock_held(state):
+        owner = running_owner(state)
+        if owner is not None:
+            if signaled is not None and owner != signaled:
+                break  # a replacement already holds the lifetime lock
+            if signaled is None and stop_owner(state, owner, signaler):
+                signaled = owner
+                deadline = time.monotonic() + STOP_TIMEOUT  # give cleanup its full budget after publication
         if time.monotonic() >= deadline:
-            print(f'pid {pid} did not stop within {STOP_TIMEOUT} s', file=sys.stderr)
+            if signaled is None:
+                print('ai-usages did not publish a locked PID file', file=sys.stderr)
+            else:
+                print(f'pid {signaled[0]} did not stop within {STOP_TIMEOUT} s', file=sys.stderr)
             return 1
-        time.sleep(0.1)
-    notify.wake(False)
+        time.sleep(LOCK_RETRY)
     print('stopped')
     return 0
 
@@ -194,7 +308,8 @@ def wrapped_command(original):
         return f'{tee} --none'
     match = SCRIPT.match(command.strip())
     if match and 'I' in match.group(1):
-        return f'{tee} --script {match.group(2)}'
+        flags = '-IB' if 'B' in match.group(1) else '-I'
+        return f'python3 {flags} {shlex.quote(TEE)} --script {match.group(2)}'
     return f'{tee} --command {shlex.quote(command)}'
 
 
@@ -202,8 +317,7 @@ def write_settings(path, settings):
     """Write through a symlinked settings file, keeping the link and the target's mode."""
     target = os.path.realpath(path)
     mode = os.stat(target).st_mode & 0o777 if os.path.exists(target) else 0o600
-    write_json(target, settings)
-    os.chmod(target, mode)
+    write_json(target, settings, mode=mode)
 
 
 def cmd_install_hook(args):
@@ -277,11 +391,14 @@ def install_agy(record):
         return 'agy: already installed'
     if isinstance(current, dict) and str(current.get('command') or '').strip():
         return f'agy: has its own statusLine command ({current["command"]}); left alone'
-    shutil.copy2(path, path + '.bak-ai-usages')
     new = dict(current) if isinstance(current, dict) else {}
     new.update({'type': 'command', 'command': agy_command(), 'enabled': True})
     settings['statusLine'] = new
-    write_settings(path, settings)
+    try:
+        shutil.copy2(path, path + '.bak-ai-usages')
+        write_settings(path, settings)
+    except OSError as error:
+        return f'agy: {error}; skipped'
     record['agy'] = {'original_statusLine': current}
     return f'agy: status line set in {path} (backup .bak-ai-usages)'
 

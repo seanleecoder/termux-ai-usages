@@ -4,6 +4,7 @@ A provider is a dict:
     {'id', 'name', 'captured_at': epoch|None, 'windows': [window], 'note': str|None}
 and a window is
     {'label', 'used': percent|None, 'resets_at': epoch|None}.
+Claude windows also carry their own `captured_at`.
 `used` is the percent of the window already consumed, for every tool. A missing
 value stays None, never 0. Nothing besides these numbers is kept: prompts,
 history, paths and credentials are never read into the result.
@@ -20,7 +21,8 @@ import subprocess
 import time
 
 from .agy_statusline import window_of
-from .claude_tee import merge_window, reading
+from .claude_tee import SAME_WINDOW, merge_window, reading
+from .notify import usage_text
 from .state import read_json
 
 
@@ -90,12 +92,16 @@ RESET = re.compile(r'^(?:(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2}),?\s+)?(?P<hou
                    r'(?P<ampm>am|pm)\s*(?:\((?P<tz>[^)]*)\))?$', re.IGNORECASE)
 
 
-def claude_reset(text, now):
-    """Epoch for a /usage reset such as 'Dec 6, 11:49am (UTC)' or '4pm (UTC)'; None unless UTC."""
+def claude_reset_fields(text, now):
+    """Keep the hour range when /usage reports an hour without minutes."""
     match = RESET.match(text.strip()) if isinstance(text, str) else None
     if not match or (match['tz'] or 'UTC').strip().upper() not in ('UTC', 'ETC/UTC', 'GMT'):
-        return None
-    hour = int(match['hour']) % 12 + (12 if match['ampm'].lower() == 'pm' else 0)
+        return {'resets_at': None}
+    hour = int(match['hour'])
+    if not 1 <= hour <= 12:
+        return {'resets_at': None}
+    hour = hour % 12 + (12 if match['ampm'].lower() == 'pm' else 0)
+    hour_only = match['min'] is None
     minute = int(match['min'] or 0)
     utc = datetime.timezone.utc
     today = datetime.datetime.fromtimestamp(now, utc)
@@ -107,11 +113,20 @@ def claude_reset(text, now):
                 when = when.replace(year=today.year + 1)
         else:
             when = today.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if when.timestamp() < now - 60:
+            stamp = when.timestamp()
+            if (hour_only and stamp + 3600 <= now) or (not hour_only and stamp < now - 60):
                 when += datetime.timedelta(days=1)
     except (TypeError, ValueError):
-        return None
-    return when.timestamp()
+        return {'resets_at': None}
+    stamp = when.timestamp()
+    if hour_only:
+        return {'resets_at': None if stamp <= now < stamp + 3600 else stamp, 'reset_hour': stamp}
+    return {'resets_at': stamp}
+
+
+def claude_reset(text, now):
+    """Epoch for a /usage reset, or None when the time is unknown."""
+    return claude_reset_fields(text, now)['resets_at']
 
 
 def claude_usage_windows(text, now):
@@ -119,12 +134,35 @@ def claude_usage_windows(text, now):
     windows = {}
     for kind, used, reset in USAGE_LINE.findall(text):
         label = '5h' if kind.lower() == 'session' else '7d'
-        windows[label] = {'label': label, 'used': float(used), 'resets_at': claude_reset(reset, now)}
+        windows[label] = {'label': label, 'used': float(used), **claude_reset_fields(reset, now)}
     return [windows[label] for label in ('5h', '7d') if label in windows]
 
 
+def merge_claude_usage(saved, live, now, live_every):
+    """Merge a window for display, using the status line's precise reset when it fits."""
+    if live is None:
+        return saved
+    hour = live.get('reset_hour')
+    if hour is not None:
+        exact = saved['resets_at'] if saved else None
+        if exact is not None and hour <= exact < hour + 3600:
+            live = dict(live, resets_at=exact)
+        else:
+            live = dict(live, resets_at=None if hour <= now < hour + 3600 else hour)
+    if saved is not None:
+        saved_reset, live_reset = saved['resets_at'], live['resets_at']
+        if (saved_reset is None and live_reset is None and saved['used'] < live['used']
+                and now - live['captured_at'] < live_every):
+            return live
+        if saved_reset is not None and live_reset is not None and abs(saved_reset - live_reset) <= SAME_WINDOW:
+            if live['captured_at'] > (saved['captured_at'] or 0) and usage_text(saved['used']) == usage_text(live['used']):
+                # The fresh poll confirmed the displayed usage, even if the cached reading has finer precision.
+                return dict(merge_window(saved, live), captured_at=live['captured_at'])
+    return merge_window(saved, live)
+
+
 class Claude:
-    """Claude Code usage from the newer of two sources.
+    """Claude Code usage merged by window from two sources.
 
     Status line: claude.json, saved by claude_tee.py whenever a session redraws it.
     Live: `claude -p /usage --no-session-persistence` (no model turn, no transcript),
@@ -138,7 +176,7 @@ class Claude:
         self.state, self.live_every, self.timeout = state, live_every, timeout
         self.command = list(command) if command else None
         self.live_checked_at = None
-        self.live_provider = None
+        self.live_windows = {}
         self.live_error = None
 
     def run(self, now):
@@ -156,31 +194,25 @@ class Claude:
         return windows, None
 
     def collect(self, now, force=False):
-        """Per window, the live or saved reading that merge_window keeps (a stale redraw cannot win)."""
+        """Return the merged Claude readings and their individual capture times."""
         if self.live_every and (force or self.live_checked_at is None
                                 or now - self.live_checked_at >= self.live_every):
             self.live_checked_at = now
             windows, self.live_error = self.run(now)
-            if windows:
-                self.live_provider = {'id': 'claude', 'name': 'CC', 'captured_at': now,
-                                      'windows': windows, 'note': None}
+            for window in windows or ():
+                if known(window['used']):
+                    self.live_windows[window['label']] = dict(window, captured_at=now)
         record = read_json(os.path.join(self.state, 'claude.json'))
-        live = self.live_provider
-        kept = {}
-        for key, label in CLAUDE_WINDOWS:
-            live_reading = None
-            for window in live['windows'] if live else []:
-                if window['label'] == label and known(window['used']):
-                    live_reading = {'used': window['used'], 'resets_at': window['resets_at'],
-                                    'captured_at': live['captured_at']}
-            kept[label] = merge_window(reading(record, key), live_reading)
+        kept = {label: merge_claude_usage(reading(record, key), self.live_windows.get(label), now, self.live_every)
+                for key, label in CLAUDE_WINDOWS}
         if not any(kept.values()):
             saved = claude(self.state, record)
             return dict(saved, note=self.live_error) if self.live_error else saved
         stamps = [r['captured_at'] for r in kept.values() if r and r['captured_at'] is not None]
         return {'id': 'claude', 'name': 'CC', 'captured_at': max(stamps, default=None),
                 'windows': [{'label': label, 'used': r['used'] if r else None,
-                             'resets_at': r['resets_at'] if r else None} for label, r in kept.items()],
+                             'resets_at': r['resets_at'] if r else None,
+                             'captured_at': r['captured_at'] if r else None} for label, r in kept.items()],
                 'note': self.live_error}
 
 
@@ -188,6 +220,7 @@ class Claude:
 
 BLOCK = 64 * 1024
 MARK = b'"rate_limits"'
+CODEX_EXIT_TIMEOUT = 5
 
 
 def codex_event(line):
@@ -362,7 +395,7 @@ def codex_rate_limits(command=None, timeout=30):
         except OSError:
             pass
         try:
-            process.wait(5)
+            process.wait(CODEX_EXIT_TIMEOUT)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGKILL)

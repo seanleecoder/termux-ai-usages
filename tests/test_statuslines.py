@@ -170,6 +170,39 @@ class InstallStatuslinesTest(unittest.TestCase):
         self.assertEqual(read_json(self.agy), {'model': 'x'})
         self.assertEqual(read(self.codex), CODEX_TOML)
 
+    def test_agy_failure_leaves_config_intact_and_codex_install_reversible(self):
+        copy, chmod = cli.shutil.copy2, os.chmod
+
+        def copy_without_agy(source, destination):
+            if source == self.agy:
+                raise PermissionError('backup denied')
+            return copy(source, destination)
+
+        def chmod_without_agy(path, mode, **kwargs):
+            if mode == 0o640 and os.path.basename(path).startswith('.tmp-'):
+                raise PermissionError('settings mode denied')
+            return chmod(path, mode, **kwargs)
+
+        for patcher, failure in (
+                (mock.patch.object(cli.shutil, 'copy2', side_effect=copy_without_agy), 'backup denied'),
+                (mock.patch.object(os, 'chmod', side_effect=chmod_without_agy), 'settings mode denied')):
+            with self.subTest(failure=failure):
+                with open(self.agy, 'w') as handle:
+                    json.dump({'model': 'x'}, handle)
+                os.chmod(self.agy, 0o640)
+                with open(self.codex, 'w') as handle:
+                    handle.write(CODEX_TOML)
+                with patcher:
+                    out = self.quiet(cli.cmd_install_statuslines)
+                self.assertIn(f'agy: {failure}; skipped', out)
+                self.assertEqual(read_json(self.agy), {'model': 'x'})
+                self.assertEqual(os.stat(self.agy).st_mode & 0o777, 0o640)
+                self.assertIn('"context-used"', read(self.codex))
+                record = read_json(os.path.join(self.tmp.name, 'state', 'statuslines.json'))
+                self.assertEqual(sorted(record), ['codex'])
+                self.quiet(cli.cmd_uninstall_statuslines)
+                self.assertNotIn('"context-used"', read(self.codex))
+
 
 if __name__ == '__main__':
     unittest.main()

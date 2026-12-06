@@ -10,14 +10,16 @@ def state_dir():
     return path
 
 
-def write_json(path, data):
-    """Write `data` as JSON with mode 0600, replacing `path` atomically."""
+def write_json(path, data, *, mode=None):
+    """Write JSON atomically with mode 0600 unless a mode is supplied."""
     directory = os.path.dirname(path) or '.'
     fd, tmp = tempfile.mkstemp(prefix='.tmp-', dir=directory)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)
             handle.write('\n')
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:

@@ -12,14 +12,15 @@ AGY: 5h 2% ↻3h11m · 7d 0% ↻6d
 
 Every number is the percent **used**. `?` means unknown (never shown as 0%),
 `reset` means the window has rolled over since the last reading, and
-`(2d old)` marks data older than 15 minutes. In the title, `–` is a window
+`(2d old)` marks data older than 15 minutes. Claude shows that age beside
+the affected window. In the title, `–` is a window
 that has reset and `⚠` marks a window at 80% or more (also in the lines).
 
 ## Sources
 
 | Tool | Where the numbers come from | Fresh when |
 | --- | --- | --- |
-| Claude Code | `claude -p /usage --no-session-persistence` every 3 minutes (no model turn, no transcript), plus `rate_limits` from the statusLine input saved by `claude_tee.py`; the newer wins | always |
+| Claude Code | `claude -p /usage --no-session-persistence` every 3 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by `claude_tee.py` from the statusLine input | always |
 | Codex | `account/rateLimits/read` via `codex app-server` every 3 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
 | Antigravity | Gemini quota from the agy status line while a session runs, otherwise `agy -p /usage` every 3 minutes (no conversation is saved) | always |
 
@@ -37,6 +38,9 @@ ai-usages install-claude-hook   # wrap Claude's statusLine (backup: settings.jso
 ai-usages start                 # background loop + termux-wake-lock
 ai-usages stop
 ```
+
+Before upgrading an older checkout with a running notifier, stop it with that
+checkout's `ai-usages stop` and start it again after upgrading.
 
 `install-claude-hook` keeps the existing status line output unchanged and
 `uninstall-claude-hook` restores it. Re-running agent-config's

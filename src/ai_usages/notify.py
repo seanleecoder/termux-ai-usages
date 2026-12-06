@@ -34,13 +34,20 @@ def warn(used):
     return '⚠' if used is not None and used >= ALERT else ''
 
 
+def usage_text(used):
+    return f'{used:.0f}%{warn(used)}' if used is not None else '?'
+
+
 def window_text(window, now):
     if has_reset(window, now):
-        return f"{window['label']} reset"
-    used = window['used']
-    text = f"{window['label']} {used:.0f}%{warn(used)}" if used is not None else f"{window['label']} ?"
-    if window['resets_at'] is not None:
-        text += f' ↻{countdown(window["resets_at"], now)}'
+        text = f"{window['label']} reset"
+    else:
+        text = f"{window['label']} {usage_text(window['used'])}"
+        if window['resets_at'] is not None:
+            text += f' ↻{countdown(window["resets_at"], now)}'
+    captured = window.get('captured_at')
+    if captured is not None and now - captured > STALE:
+        text += f' ({ago(now - captured)} old)'
     return text
 
 
@@ -62,7 +69,7 @@ def line(provider, now):
         return f"{provider['name']}: {provider['note'] or 'no data'}"
     text = f"{provider['name']}: " + ' · '.join(window_text(w, now) for w in provider['windows'])
     captured = provider['captured_at']
-    if captured is not None and now - captured > STALE:
+    if captured is not None and now - captured > STALE and not any('captured_at' in w for w in provider['windows']):
         text += f' ({ago(now - captured)} old)'
     if provider['note']:
         text += f" [{provider['note']}]"
@@ -81,13 +88,14 @@ def available():
 
 
 TIMEOUT = 30  # Termux:API can hang while its app is paused or killed
+CLEANUP_TIMEOUT = 4
 
 
-def call(command):
+def call(command, timeout=None):
     """Run a Termux:API command; True when it exits 0. Never raises on a hang or a missing tool."""
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, timeout=TIMEOUT, check=False)
+                                stderr=subprocess.DEVNULL, timeout=TIMEOUT if timeout is None else timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0
@@ -104,11 +112,11 @@ def post(title, content, refresh_command=None):
 
 def remove():
     if shutil.which('termux-notification-remove'):
-        call(['termux-notification-remove', NOTIFICATION_ID])
+        call(['termux-notification-remove', NOTIFICATION_ID], min(CLEANUP_TIMEOUT, TIMEOUT))
 
 
 def wake(lock):
     """termux-wake-lock (True) or termux-wake-unlock (False), when installed."""
     name = 'termux-wake-lock' if lock else 'termux-wake-unlock'
     if shutil.which(name):
-        call([name])
+        call([name], TIMEOUT if lock else min(CLEANUP_TIMEOUT, TIMEOUT))

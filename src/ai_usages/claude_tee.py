@@ -17,6 +17,7 @@ interpreter start). Saving never breaks the status line.
 
 Standalone on purpose: `python3 -I` leaves this directory off sys.path.
 """
+import fcntl
 import io
 import json
 import os
@@ -27,7 +28,8 @@ import tempfile
 import time
 
 WINDOWS = ('five_hour', 'seven_day')
-SAME_WINDOW = 3600  # resets this close are one window: /usage may print only the hour ("4pm")
+SAME_WINDOW = 3600  # tolerate differences between reset times from /usage and the status line
+CACHE_LOCK_TIMEOUT = 0.1
 
 
 def known(value):
@@ -65,13 +67,18 @@ def merge_window(a, b):
     """The reading to keep of two readings of the same window (either may be None).
 
     A reset more than SAME_WINDOW later is a newer window and wins. Within one window
-    the higher percentage wins, because usage never decreases until the reset. Without
-    both reset times, or on a tie, the newer reading wins.
+    the higher percentage wins, because usage never decreases until the reset.
+    A redraw without a reset time can still belong to an older reading's active window.
     """
     if a is None or b is None:
         return a if b is None else b
-    newer = b if (b['captured_at'] or 0) >= (a['captured_at'] or 0) else a
+    older, newer = (a, b) if (b['captured_at'] or 0) >= (a['captured_at'] or 0) else (b, a)
     if a['resets_at'] is None or b['resets_at'] is None:
+        reset = older['resets_at']
+        if reset is not None and newer['captured_at'] is not None and newer['captured_at'] < reset:
+            if older['used'] > newer['used']:
+                return older
+            return dict(newer, resets_at=reset)
         return newer
     if abs(a['resets_at'] - b['resets_at']) > SAME_WINDOW:
         return a if a['resets_at'] > b['resets_at'] else b
@@ -110,7 +117,21 @@ def save(text, now):
         return
     directory = os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages')
     os.makedirs(directory, mode=0o700, exist_ok=True)
-    path = os.path.join(directory, 'claude.json')
+    with open(os.path.join(directory, 'claude.lock'), 'a') as lock:
+        deadline = time.monotonic() + CACHE_LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return
+                time.sleep(min(0.01, left))
+        save_locked(os.path.join(directory, 'claude.json'), record)
+
+
+def save_locked(path, record):
     try:
         with open(path, encoding='utf-8') as handle:
             old = json.load(handle)
@@ -119,7 +140,7 @@ def save(text, now):
     record = merge(old, record)
     if isinstance(old, dict) and values(record) == values(old):
         return  # a redraw repeating (or lowering) known values: keep when they were first seen
-    fd, tmp = tempfile.mkstemp(prefix='.tmp-claude-', dir=directory)
+    fd, tmp = tempfile.mkstemp(prefix='.tmp-claude-', dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             json.dump(record, handle)
