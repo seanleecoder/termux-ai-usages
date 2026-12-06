@@ -1,4 +1,4 @@
-"""ai-usages: live Claude Code, Codex and Antigravity usage in an Android notification.
+"""ai-usages: live Claude Code, Codex, Antigravity and Grok Build usage in an Android notification.
 
     ai-usages status                 print the current usage once
     ai-usages run                    keep the notification updated (foreground)
@@ -99,6 +99,7 @@ def run_locked(args, state):
     refresh_command = f"{shutil.which('touch') or 'touch'} {shlex.quote(refresh)}"
     collector = Collector(state)
     collector.agy.every = collector.codex.live_every = collector.claude.live_every = args.poll_interval
+    collector.grok.every = args.poll_interval
     last, force = None, True
     # No wake lock: the loop pauses while the device sleeps, and the wall-clock
     # deadline below makes it update as soon as the device wakes.

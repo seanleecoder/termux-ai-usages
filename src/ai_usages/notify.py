@@ -52,7 +52,7 @@ def window_text(window, now):
 
 
 def headline(provider, now):
-    """'CC 17/12': every window's percent in order (5h/7d); '–' once reset, '?' if unknown."""
+    """Every window's percent in order, as in 'CC 17/12' or 'GB 12'."""
     values = []
     for window in provider['windows']:
         if has_reset(window, now):
@@ -77,7 +77,7 @@ def line(provider, now):
 
 
 def render(providers, now=None):
-    """(title, content): the title is each tool's 5h/7d percent, the content one line per tool."""
+    """Return a title with each tool's usage and content with one line per tool."""
     now = time.time() if now is None else now
     title = ' · '.join(headline(p, now) for p in providers)
     return title, '\n'.join(line(p, now) for p in providers)

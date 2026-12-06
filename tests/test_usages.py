@@ -571,6 +571,108 @@ class AntigravityStatuslineTest(TempState):
         run.assert_not_called()
 
 
+GROK_OUTPUT = {'status': 'ok', 'period': 'monthly', 'usedPercent': 12.25,
+               'resetsAt': '2026-12-19T00:00:00Z', 'plan': 'acct-secret',
+               'payAsYouGo': {'mode': 'billing-secret', 'usedCents': 125}, 'partialFailure': None}
+
+
+class GrokTest(TempState):
+    def test_normalizes_only_plan_usage(self):
+        provider = collectors.grok_provider(GROK_OUTPUT, NOW)
+        self.assertEqual(provider, {'id': 'grok', 'name': 'GB', 'captured_at': NOW, 'note': None,
+                                    'windows': [{'label': '1mo', 'used': 12.25, 'resets_at': 1797638400}]})
+
+    def test_optional_period_reset_and_partial_failure(self):
+        data = dict(GROK_OUTPUT, period='private-period', usedPercent=0, resetsAt='invalid',
+                    partialFailure={'error': 'private-detail'})
+        provider = collectors.grok_provider(data, NOW)
+        self.assertEqual(provider['windows'], [{'label': 'plan', 'used': 0, 'resets_at': None}])
+        self.assertEqual(provider['note'], 'partial usage data')
+        for label in ('weekly', 'daily'):
+            with self.subTest(label=label):
+                provider = collectors.grok_provider({'status': 'ok', 'period': label, 'usedPercent': 100}, NOW)
+                self.assertEqual(provider['windows'], [{'label': label, 'used': 100, 'resets_at': None}])
+
+    def test_rejects_unusable_usage(self):
+        for value in (None, True, '12', -1, 150, float('nan'), float('inf')):
+            with self.subTest(value=value):
+                self.assertIsNone(collectors.grok_provider(dict(GROK_OUTPUT, usedPercent=value), NOW))
+        for data in ([], {'status': 'ok'}, dict(GROK_OUTPUT, status='error')):
+            with self.subTest(data=data):
+                self.assertIsNone(collectors.grok_provider(data, NOW))
+
+    def test_omits_missing_cli_and_uses_executable_local_fallback(self):
+        executable = os.path.join(self.tmp.name, 'grok')
+        with mock.patch.dict(os.environ, {'PATH': self.state}), \
+                mock.patch.object(collectors.os.path, 'expanduser', return_value=executable):
+            grok = collectors.Grok(self.state)
+            self.assertIsNone(grok.collect(NOW, force=True))
+            with open(executable, 'w') as script:
+                script.write(f'#!{sys.executable}\nimport os, sys\n'
+                             f'assert os.getcwd() == {self.state!r}\n'
+                             'assert sys.argv[1:] == ["usage", "--json"]\n'
+                             'assert sys.stdin.read() == ""\n'
+                             f'print({json.dumps(GROK_OUTPUT)!r})\n')
+            os.chmod(executable, 0o600)
+            self.assertIsNone(grok.collect(NOW, force=True))
+            os.chmod(executable, 0o700)
+            self.assertEqual(grok.collect(NOW, force=True), collectors.grok_provider(GROK_OUTPUT, NOW))
+
+    def test_poll_cadence_force_and_disabled_reads(self):
+        grok = collectors.Grok(self.state, every=180, command=['fake-grok'])
+        with mock.patch.object(grok, 'run', side_effect=lambda command, now:
+                               (collectors.grok_provider(GROK_OUTPUT, now), None)) as run:
+            self.assertEqual(grok.collect(NOW)['captured_at'], NOW)
+            self.assertEqual(grok.collect(NOW + 179)['captured_at'], NOW)
+            self.assertEqual(grok.collect(NOW + 180)['captured_at'], NOW + 180)
+            self.assertEqual(grok.collect(NOW + 181, force=True)['captured_at'], NOW + 181)
+            grok.every = 0
+            self.assertEqual(grok.collect(NOW + 400, force=True)['captured_at'], NOW + 181)
+        self.assertEqual(run.call_args_list, [mock.call(['fake-grok'], NOW), mock.call(['fake-grok'], NOW + 180),
+                                             mock.call(['fake-grok'], NOW + 181)])
+
+    def test_errors_show_unknown_until_success_and_keep_last_good(self):
+        failure = (None, 'grok usage failed (exit 1)')
+        reading = collectors.grok_provider(GROK_OUTPUT, NOW + 1)
+        grok = collectors.Grok(self.state, every=1, command=['fake-grok'])
+        with mock.patch.object(grok, 'run', side_effect=[failure, (reading, None), failure, (reading, None)]):
+            title, line = notify.render([grok.collect(NOW)], NOW)
+            self.assertEqual((title, line), ('GB ?', f'GB: {failure[1]}'))
+            self.assertEqual(grok.collect(NOW + 1), reading)
+            stale = grok.collect(NOW + 1000)
+            self.assertEqual(stale, dict(reading, note=failure[1]))
+            self.assertIn('(16m old)', notify.line(stale, NOW + 1000))
+            self.assertEqual(grok.collect(NOW + 1001), reading)
+
+    def test_cli_errors_have_generic_notes(self):
+        for source, note in [('print("private-detail")', 'grok usage gave no plan data'),
+                             ('raise SystemExit("private-detail")', 'grok usage failed (exit 1)'),
+                             ('import time; time.sleep(10)', 'grok usage failed: TimeoutExpired')]:
+            with self.subTest(note=note):
+                grok = collectors.Grok(self.state, command=[sys.executable, '-c', source], timeout=1)
+                provider = grok.collect(NOW)
+                self.assertEqual((provider['windows'], provider['note']), ([], note))
+
+    def test_descendant_holding_stdout_does_not_delay_read(self):
+        pid_path = os.path.join(self.state, 'stub-child.pid')
+        stub = '''import subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])
+with open(sys.argv[1], 'w') as handle:
+    handle.write(str(child.pid))
+print(sys.argv[2])
+'''
+        grok = collectors.Grok(self.state, command=[sys.executable, '-c', stub, pid_path, json.dumps(GROK_OUTPUT)],
+                               timeout=3)
+        try:
+            self.assertEqual(grok.collect(NOW), collectors.grok_provider(GROK_OUTPUT, NOW))
+        finally:
+            try:
+                with open(pid_path) as handle:
+                    os.kill(int(handle.read()), signal.SIGTERM)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+
+
 class RenderTest(unittest.TestCase):
     def provider(self, ident, name, windows, captured_at=NOW, note=None):
         return {'id': ident, 'name': name, 'captured_at': captured_at, 'windows': windows, 'note': note}
@@ -633,7 +735,7 @@ class RunLoopTest(TempState):
     PROVIDERS = [{'id': 'claude', 'name': 'CC', 'captured_at': NOW, 'note': None,
                   'windows': [{'label': '5h', 'used': 10, 'resets_at': None}]}]
 
-    def run_loop(self, ticks, post=None, collect=None, remove=None, available=True):
+    def run_loop(self, ticks, post=None, collect=None, remove=None, available=True, collector=None, poll_interval=180):
         """cmd_run with a fake clock, stopped by Ctrl-C after `ticks` updates. Returns (code, mocks, stderr)."""
         clock = [NOW]
         real_tick, count = cli.tick, [0]
@@ -644,8 +746,9 @@ class RunLoopTest(TempState):
                 raise KeyboardInterrupt
             return real_tick(*args)
 
-        collector = mock.Mock()
-        collector.collect.side_effect = collect or (lambda *a, **k: self.PROVIDERS)
+        if collector is None:
+            collector = mock.Mock()
+            collector.collect.side_effect = collect or (lambda *a, **k: self.PROVIDERS)
         with ExitStack() as patches, redirect_stderr(io.StringIO()) as err:
             mocks = {
                 'post': patches.enter_context(mock.patch.object(notify, 'post', side_effect=post or (lambda *a, **k: True))),
@@ -657,8 +760,27 @@ class RunLoopTest(TempState):
             patches.enter_context(mock.patch.object(cli.time, 'time', side_effect=lambda: clock[0]))
             patches.enter_context(mock.patch.object(cli.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)))
             patches.enter_context(mock.patch.object(cli.signal, 'signal'))
-            code = cli.cmd_run(argparse.Namespace(interval=30, poll_interval=180))
+            code = cli.cmd_run(argparse.Namespace(interval=30, poll_interval=poll_interval))
         return code, mocks, err.getvalue()
+
+    def test_grok_uses_poll_interval_and_is_posted_and_saved(self):
+        grok = collectors.Grok(self.state, command=[sys.executable, '-c', f'print({json.dumps(GROK_OUTPUT)!r})'])
+        agy = {'id': 'agy', 'name': 'AGY', 'captured_at': None, 'windows': [], 'note': None}
+        codex = dict(agy, id='codex', name='CX')
+        collector = collectors.Collector(self.state, grok=grok)
+        self.enterContext(mock.patch.object(collector.claude, 'collect', return_value=self.PROVIDERS[0]))
+        self.enterContext(mock.patch.object(collector.codex, 'collect', return_value=codex))
+        self.enterContext(mock.patch.object(collector.agy, 'collect', return_value=[agy]))
+        code, mocks, _ = self.run_loop(1, collector=collector, poll_interval=73)
+        self.assertEqual((code, grok.every), (0, 73))
+        mocks['post'].assert_called_once()
+        title, content = mocks['post'].call_args.args
+        self.assertEqual(title, 'CC 10 · CX ? · AGY ? · GB 12')
+        self.assertRegex(content.splitlines()[-1], r'^GB: 1mo 12% ↻\d+d$')
+        snapshot = read_json(os.path.join(self.state, 'snapshot.json'))
+        self.assertEqual(snapshot['providers'], [self.PROVIDERS[0], codex, agy,
+                                                 collectors.grok_provider(GROK_OUTPUT, NOW)])
+        self.assertNotIn('secret', json.dumps(snapshot))
 
     def test_failed_post_is_retried(self):
         code, mocks, _ = self.run_loop(3, post=[False, True, True])

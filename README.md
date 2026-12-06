@@ -1,13 +1,14 @@
 # ai-usages
 
-Live Claude Code, Codex and Antigravity plan usage in an ongoing Android
+Live Claude Code, Codex, Antigravity and Grok Build plan usage in an ongoing Android
 notification, from Termux. Python standard library only.
 
 ```
-CC 34/61 · CX –/27 · AGY 2/0                       <- title: each tool's 5h/7d percent
+CC 34/61 · CX –/27 · AGY 2/0 · GB 12
 CC: 5h 34% ↻2h10m · 7d 61% ↻3d
 CX: 5h reset · 7d 27% ↻3d (2d old)
 AGY: 5h 2% ↻3h11m · 7d 0% ↻6d
+GB: 1mo 12% ↻12d
 ```
 
 Every number is the percent **used**. `?` means unknown (never shown as 0%),
@@ -23,6 +24,7 @@ that has reset and `⚠` marks a window at 80% or more (also in the lines).
 | Claude Code | `claude -p /usage --no-session-persistence` every 3 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by `claude_tee.py` from the statusLine input | always |
 | Codex | `account/rateLimits/read` via `codex app-server` every 3 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
 | Antigravity | Gemini quota from the agy status line while a session runs, otherwise `agy -p /usage` every 3 minutes (no conversation is saved) | always |
+| Grok Build | `grok usage --json` every 3 minutes while signed in. Shows the plan period reported by Grok, such as `1mo` for monthly. | on a successful poll |
 
 Only the percentages and reset times are kept, in `~/.local/state/ai-usages/`.
 Prompts, history and credential files are never read.
@@ -50,7 +52,7 @@ checkout's `ai-usages stop` and start it again after upgrading.
 `install-statusline.py` replaces the wrapper; run `install-claude-hook` again.
 
 The notification's **Refresh** button forces an immediate update, including
-Antigravity. To start at boot, install Termux:Boot and add
+Antigravity and Grok Build. To start at boot, install Termux:Boot and add
 `~/.termux/boot/ai-usages` containing `ai-usages start`. Set Termux's battery
 usage to Unrestricted so Android does not pause it.
 
