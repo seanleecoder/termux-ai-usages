@@ -1,12 +1,15 @@
+import argparse
 import io
 import json
 import os
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -70,14 +73,37 @@ class ClaudeTeeTest(TempState):
         self.assertNotIn('secret', text)
         self.assertEqual(json.loads(text), {
             'captured_at': NOW,
-            'five_hour': {'used_percentage': 34, 'resets_at': NOW + 600},
-            'seven_day': {'used_percentage': 61.5, 'resets_at': NOW + 3 * 86400}})
+            'five_hour': {'used_percentage': 34, 'resets_at': NOW + 600, 'captured_at': NOW},
+            'seven_day': {'used_percentage': 61.5, 'resets_at': NOW + 3 * 86400, 'captured_at': NOW}})
 
     def test_session_without_rate_limits_keeps_previous_values(self):
         claude_tee.save(self.session(), NOW)
         claude_tee.save(self.session(limits=False), NOW + 60)
         claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': None}}}), NOW + 90)
         self.assertEqual(read_json(os.path.join(self.state, 'claude.json'))['captured_at'], NOW)
+
+    def limits(self, used, resets_at):
+        return json.dumps({'rate_limits': {'five_hour': {'used_percentage': used, 'resets_at': resets_at}}})
+
+    def test_redraw_with_same_or_older_values_does_not_rewrite(self):
+        path = os.path.join(self.state, 'claude.json')
+        claude_tee.save(self.limits(30, NOW + 600), NOW)
+        claude_tee.save(self.limits(30, NOW + 600), NOW + 60)   # same values: first sighting kept
+        claude_tee.save(self.limits(20, NOW + 600), NOW + 90)   # an idle session's older numbers
+        self.assertEqual((read_json(path)['captured_at'], read_json(path)['five_hour']['used_percentage']), (NOW, 30))
+        claude_tee.save(self.limits(35, NOW + 600), NOW + 120)  # usage grew
+        self.assertEqual((read_json(path)['captured_at'], read_json(path)['five_hour']['used_percentage']), (NOW + 120, 35))
+        claude_tee.save(self.limits(2, NOW + 600 + 5 * 3600), NOW + 700)  # the next window
+        self.assertEqual(read_json(path)['five_hour']['used_percentage'], 2)
+
+    def test_merge_window_rules(self):
+        def r(used, resets_at, captured_at):
+            return {'used': used, 'resets_at': resets_at, 'captured_at': captured_at}
+        merge = claude_tee.merge_window
+        self.assertEqual(merge(None, r(5, None, NOW))['used'], 5)
+        self.assertEqual(merge(r(80, NOW + 600, NOW), r(0, None, NOW + 9))['used'], 0)  # no reset time: newer
+        self.assertEqual(merge(r(16, NOW + 600, NOW + 9), r(10, NOW + 1800, NOW + 60))['used'], 16)  # one window
+        self.assertEqual(merge(r(90, NOW + 600, NOW + 60), r(1, NOW + 600 + 5 * 3600, NOW))['used'], 1)  # newer window
 
     @unittest.skipUnless(os.path.exists(STATUSLINE), 'claude-statusline.py not present')
     def test_output_identical_to_original_statusline(self):
@@ -97,6 +123,22 @@ class ClaudeTeeTest(TempState):
     def test_none_mode_prints_nothing(self):
         result = self.run_tee(['--none'], self.session())
         self.assertEqual((result.returncode, result.stdout), (0, ''))
+
+    def test_script_can_read_stdin_buffer(self):
+        script = os.path.join(self.tmp.name, 'sl.py')
+        with open(script, 'w') as handle:
+            handle.write('import json, sys\nprint(json.load(sys.stdin.buffer)["context_window"]["used_percentage"])\n')
+        self.assertEqual(self.run_tee(['--script', script], self.session()).stdout, '42\n')
+
+    def test_command_keeps_the_scripts_own_directory(self):
+        folder = os.path.join(self.tmp.name, 'sl')
+        os.makedirs(folder)
+        with open(os.path.join(folder, 'helper.py'), 'w') as handle:
+            handle.write('TEXT = "from helper"\n')
+        with open(os.path.join(folder, 'sl.py'), 'w') as handle:
+            handle.write('from helper import TEXT\nprint(TEXT)\n')
+        command = f'{shlex.quote(sys.executable)} {shlex.quote(os.path.join(folder, "sl.py"))}'
+        self.assertEqual(self.run_tee(['--command', command], self.session()).stdout, 'from helper\n')
 
 
 USAGE_TEXT = """You are currently using your subscription to power your Claude Code usage
@@ -151,6 +193,17 @@ class ClaudeLiveTest(TempState):
         provider = live.collect(NOW + 60)  # cached live read is older than the status line
         self.assertEqual((provider['captured_at'], provider['windows'][0]['used']), (NOW + 30, 20))
         self.assertEqual(live.collect(NOW + 200)['captured_at'], NOW + 200)
+
+    def test_stale_redraw_does_not_beat_live_read(self):
+        live = collectors.Claude(self.state, command=self.fake_claude(USAGE_TEXT))
+        resets = live.collect(NOW)['windows'][0]['resets_at']  # live: 5h 16%
+        claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 10, 'resets_at': resets + 30}}}),
+                        NOW + 30)
+        provider = live.collect(NOW + 60)
+        self.assertEqual((provider['windows'][0]['used'], provider['captured_at']), (16.0, NOW))
+        claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 4, 'resets_at': resets + 5 * 3600}}}),
+                        NOW + 90)
+        self.assertEqual(live.collect(NOW + 120)['windows'][0]['used'], 4)  # a later window wins
 
     def test_live_failure_keeps_statusline_with_note(self):
         claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 20}}}), NOW)
@@ -242,6 +295,18 @@ class CodexTest(unittest.TestCase):
         self.assertEqual(provider['windows'], [])
         self.assertIn('no data', provider['note'])
 
+    def test_newest_main_bucket_event_wins(self):
+        self.write(os.path.join(self.day_dir(), 'rollout-a.jsonl'), codex_line('2026-12-06T08:00:00Z', primary=11))
+        self.write(os.path.join(self.day_dir(), 'rollout-b.jsonl'),
+                   codex_line('2026-12-06T09:00:00Z', primary=22, limit_id=None))
+        self.assertEqual(self.codex.collect(NOW)['windows'][0]['used'], 22)
+
+    def test_main_bucket_without_id_beats_newer_other_bucket(self):
+        self.write(os.path.join(self.day_dir(), 'rollout-a.jsonl'),
+                   codex_line('2026-12-06T08:00:00Z', primary=11, limit_id=None)
+                   + codex_line('2026-12-06T09:00:00Z', primary=99, limit_id='other'))
+        self.assertEqual(self.codex.collect(NOW)['windows'][0]['used'], 11)
+
 
 LIVE_RESULT = {
     'accountId': 'acct-secret',
@@ -290,15 +355,36 @@ class CodexLiveTest(unittest.TestCase):
         self.assertEqual(provider['windows'][0]['used'], 90)
         self.assertIn('no rate limits', provider['note'])
 
+    def test_live_failure_without_logs_shows_the_error(self):
+        empty = os.path.join(self.tmp.name, 'empty')
+        os.makedirs(empty)
+        live = mock.Mock(return_value=(None, 'codex app-server gave no rate limits'))
+        provider = collectors.Codex(empty, live=live).collect(NOW)
+        self.assertEqual((provider['windows'], provider['note']), ([], 'codex app-server gave no rate limits'))
+
+    def fake_server(self, replies):
+        """A server that reads the three requests, then writes `replies` (bytes) in ONE write and stays up."""
+        return [sys.executable, '-c', ("import sys, time\n"
+                                       "for _ in range(3): sys.stdin.buffer.readline()\n"
+                                       "sys.stdout.buffer.write(%r); sys.stdout.buffer.flush()\n"
+                                       "time.sleep(30)\n") % (replies,)]
+
     def test_rpc_against_fake_server(self):
-        server = ("import json,sys\n"
-                  "for line in sys.stdin:\n"
-                  "    m=json.loads(line)\n"
-                  "    if m.get('id')==1:\n"
-                  "        print(json.dumps({'id':1,'result':%r}), flush=True)\n") % (LIVE_RESULT,)
-        result, error = collectors.codex_rate_limits([sys.executable, '-c', server], timeout=10)
+        # initialize's reply, a notification and the rate-limit reply arrive together
+        replies = b''.join(json.dumps(m).encode() + b'\n' for m in (
+            {'id': 0, 'result': {}}, {'method': 'remoteControl/status/changed', 'params': {}},
+            {'id': 1, 'result': LIVE_RESULT}))
+        start = time.monotonic()
+        result, error = collectors.codex_rate_limits(self.fake_server(replies), timeout=10)
         self.assertIsNone(error)
         self.assertEqual(result['rateLimits']['secondary']['usedPercent'], 27)
+        self.assertLess(time.monotonic() - start, 5)
+        garbled = b'\xff\xfe\n' + json.dumps({'id': 1, 'result': LIVE_RESULT}).encode() + b'\n'
+        self.assertIsNone(collectors.codex_rate_limits(self.fake_server(garbled), timeout=10)[1])
+        start = time.monotonic()
+        self.assertEqual(collectors.codex_rate_limits(self.fake_server(b'{"id": 1, "res'), timeout=1),
+                         (None, 'codex app-server gave no rate limits'))
+        self.assertLess(time.monotonic() - start, 5)
         silent = [sys.executable, '-c', 'import time; time.sleep(30)']
         start = time.monotonic()
         self.assertEqual(collectors.codex_rate_limits(silent, timeout=1),
@@ -325,7 +411,7 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(collectors.agy_windows('Claude and GPT models\tWeekly Limit Remaining\t90%\t2026-12-13T07:03:50Z\n'), [])
 
     def test_failure_keeps_last_good_and_notes_error(self):
-        agy = collectors.Antigravity(every=0)
+        agy = collectors.Antigravity(every=1)
         with mock.patch.object(agy, 'run', return_value=(collectors.agy_windows(AGY_OUTPUT), None)):
             self.assertEqual(agy.collect(NOW)[0]['captured_at'], NOW)
         with mock.patch.object(agy, 'run', return_value=(None, 'agy failed: TimeoutExpired')):
@@ -389,6 +475,21 @@ class AntigravityStatuslineTest(TempState):
         agy.collect(NOW)
         run.assert_called_once()
 
+    def test_statusline_written_during_the_poll_is_used(self):
+        self.write_statusline(NOW + 5)  # saved while Claude and Codex were being read
+        agy, run = self.agy()
+        self.assertEqual(agy.collect(NOW)[0]['captured_at'], NOW + 5)
+        run.assert_not_called()
+
+    def test_poll_interval_zero_never_runs_agy(self):
+        agy, run = self.agy()
+        agy.every = 0
+        self.assertIn('no data yet', agy.collect(NOW, force=True)[0]['note'])
+        self.write_statusline(NOW - 600)
+        self.assertEqual(agy.collect(NOW, force=True)[0]['captured_at'], NOW - 600)
+        self.assertEqual(agy.collect(NOW + 30)[0]['captured_at'], NOW - 600)
+        run.assert_not_called()
+
 
 class RenderTest(unittest.TestCase):
     def provider(self, ident, name, windows, captured_at=NOW, note=None):
@@ -420,6 +521,151 @@ class RenderTest(unittest.TestCase):
         title, content = notify.render([self.provider('codex', 'CX', windows)], NOW)
         self.assertEqual(title, 'CX 80⚠/79')
         self.assertEqual(content, 'CX: 5h 80%⚠ ↻10m · 7d 79%')
+
+
+class NotifyTest(unittest.TestCase):
+    def test_post_reports_failure_without_raising(self):
+        for outcome in (subprocess.TimeoutExpired('termux-notification', 30), OSError('gone')):
+            with mock.patch('subprocess.run', side_effect=outcome):
+                self.assertFalse(notify.post('t', 'c'))
+        with mock.patch('subprocess.run', return_value=mock.Mock(returncode=1)):
+            self.assertFalse(notify.post('t', 'c'))
+        with mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)):
+            self.assertTrue(notify.post('t', 'c'))
+
+    def test_hung_termux_api_times_out(self):
+        fake = os.path.join(tempfile.mkdtemp(), 'termux-notification')
+        self.addCleanup(lambda: os.unlink(fake))
+        with open(fake, 'w') as handle:
+            handle.write(f'#!{sys.executable}\nimport time\ntime.sleep(30)\n')
+        os.chmod(fake, 0o700)
+        with mock.patch.object(notify, 'TIMEOUT', 0.5), \
+                mock.patch.dict(os.environ, {'PATH': os.path.dirname(fake) + os.pathsep + os.environ['PATH']}):
+            self.assertFalse(notify.post('t', 'c'))
+
+    def test_remove_and_wake_never_raise(self):
+        with mock.patch('shutil.which', return_value='/bin/x'), \
+                mock.patch('subprocess.run', side_effect=subprocess.TimeoutExpired('x', 30)):
+            notify.remove()
+            notify.wake(True)
+            notify.wake(False)
+
+
+class RunLoopTest(TempState):
+    PROVIDERS = [{'id': 'claude', 'name': 'CC', 'captured_at': NOW, 'note': None,
+                  'windows': [{'label': '5h', 'used': 10, 'resets_at': None}]}]
+
+    def run_loop(self, ticks, post=None, collect=None, remove=None, available=True):
+        """cmd_run with a fake clock, stopped by Ctrl-C after `ticks` updates. Returns (code, mocks, stderr)."""
+        clock = [NOW]
+        real_tick, count = cli.tick, [0]
+
+        def tick(*args):
+            count[0] += 1
+            if count[0] > ticks:
+                raise KeyboardInterrupt
+            return real_tick(*args)
+
+        collector = mock.Mock()
+        collector.collect.side_effect = collect or (lambda *a, **k: self.PROVIDERS)
+        mocks = {
+            'post': mock.patch.object(notify, 'post', side_effect=post or (lambda *a, **k: True)).start(),
+            'remove': mock.patch.object(notify, 'remove', side_effect=remove).start(),
+            'wake': mock.patch.object(notify, 'wake').start(),
+        }
+        mock.patch.object(notify, 'available', return_value=available).start()
+        mock.patch.object(cli, 'Collector', return_value=collector).start()
+        mock.patch.object(cli, 'tick', side_effect=tick).start()
+        mock.patch.object(cli.time, 'time', side_effect=lambda: clock[0]).start()
+        mock.patch.object(cli.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)).start()
+        mock.patch.object(cli.signal, 'signal').start()
+        self.addCleanup(mock.patch.stopall)
+        with redirect_stderr(io.StringIO()) as err:
+            code = cli.cmd_run(argparse.Namespace(interval=30, poll_interval=180))
+        mock.patch.stopall()
+        return code, mocks, err.getvalue()
+
+    def test_failed_post_is_retried(self):
+        code, mocks, _ = self.run_loop(3, post=[False, True, True])
+        self.assertEqual(code, 0)
+        self.assertEqual(mocks['post'].call_count, 2)  # retried once, then the text is unchanged
+
+    def test_collector_error_does_not_end_the_loop(self):
+        results = [RuntimeError('boom'), self.PROVIDERS]
+        def collect(*args, **kwargs):
+            result = results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        code, mocks, err = self.run_loop(2, collect=collect)
+        self.assertIn('boom', err)
+        mocks['post'].assert_called_once()
+
+    def test_cleanup_runs_when_remove_fails(self):
+        with self.assertRaises(RuntimeError):
+            self.run_loop(1, remove=RuntimeError('remove hung'))
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'run.pid')))
+
+    def test_wake_lock_follows_the_loop(self):
+        _, mocks, _ = self.run_loop(1)
+        self.assertEqual(mocks['wake'].call_args_list, [mock.call(True), mock.call(False)])
+        code, mocks, _ = self.run_loop(1, available=False)
+        self.assertEqual(code, 1)
+        mocks['wake'].assert_not_called()
+
+
+DAEMON = """import fcntl, os, signal, sys, time
+state, delay = sys.argv[1], float(sys.argv[2])
+lock = open(os.path.join(state, 'run.lock'), 'a')
+fcntl.flock(lock, fcntl.LOCK_EX)
+open(os.path.join(state, 'run.pid'), 'w').write(f'{os.getpid()}\\n')
+if delay < 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    signal.signal(signal.SIGTERM, lambda *a: (time.sleep(delay), sys.exit(0)))
+print('ready', flush=True)
+time.sleep(60)
+"""
+
+
+class StartStopTest(TempState):
+    def setUp(self):
+        super().setUp()
+        self.wake = mock.patch.object(notify, 'wake').start()  # never touch the real wake lock
+        self.addCleanup(mock.patch.stopall)
+
+    def daemon(self, delay):
+        child = subprocess.Popen([sys.executable, '-I', '-B', '-c', DAEMON, self.state, str(delay)],
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (child.poll() is None and child.kill(), child.wait(), child.stdout.close()))
+        self.assertEqual(child.stdout.readline().strip(), 'ready')
+        return child
+
+    def quiet(self, func):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            code = func(None)
+        return code, out.getvalue()
+
+    def test_stale_pid_without_lock_is_not_running(self):
+        with open(os.path.join(self.state, 'run.pid'), 'w') as handle:
+            handle.write(f'{os.getpid()}\n')  # alive, same uid, but not the loop
+        self.assertIsNone(cli.running_pid(self.state))
+        with mock.patch.object(cli.os, 'kill') as kill:
+            self.assertEqual(self.quiet(cli.cmd_stop), (0, 'not running\n'))
+        kill.assert_not_called()
+        self.wake.assert_called_once_with(False)  # a leaked wake lock is still released
+
+    def test_stop_waits_until_the_loop_has_exited(self):
+        child = self.daemon(0.3)
+        self.assertEqual(cli.running_pid(self.state), child.pid)
+        self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
+        self.assertFalse(cli.lock_held(self.state))
+        self.assertEqual(child.wait(5), 0)
+
+    def test_stop_reports_a_loop_that_does_not_exit(self):
+        self.daemon(-1)
+        with mock.patch.object(cli, 'STOP_TIMEOUT', 0.5):
+            self.assertEqual(self.quiet(cli.cmd_stop)[0], 1)
 
 
 class HookInstallTest(TempState):
@@ -459,6 +705,23 @@ class HookInstallTest(TempState):
         self.assertTrue(cli.wrapped_command(None).endswith('--none'))
         self.assertIn("--command 'bash ~/sl.sh | cut -c1-80'",
                       cli.wrapped_command({'command': 'bash ~/sl.sh | cut -c1-80'}))
+        for isolated in ('python3 -I /x/sl.py', 'python3 -IB /x/sl.py', 'python3 -B -I /x/sl.py'):
+            self.assertTrue(cli.wrapped_command({'command': isolated}).endswith('--script /x/sl.py'), isolated)
+        for other in ('python3 /x/sl.py', 'python3 -u /x/sl.py', 'python /x/sl.py', 'python3 -I ~/sl.py',
+                      'python3 -B /x/sl.py'):
+            self.assertIn(f'--command {shlex.quote(other)}', cli.wrapped_command({'command': other}), other)
+
+    def test_symlinked_settings_stay_a_link(self):
+        real = os.path.join(self.tmp.name, 'dotfiles', 'settings.json')
+        os.makedirs(os.path.dirname(real))
+        with open(real, 'w') as handle:
+            json.dump({'model': 'opus'}, handle)
+        os.symlink(real, self.settings)
+        self.quiet(cli.cmd_install_hook)
+        self.assertEqual(os.readlink(self.settings), real)
+        self.assertIn('claude_tee.py', read_json(real)['statusLine']['command'])
+        self.quiet(cli.cmd_uninstall_hook)
+        self.assertEqual((os.readlink(self.settings), read_json(real)), (real, {'model': 'opus'}))
 
     def test_uninstall_without_statusline_removes_key(self):
         self.write_settings({'model': 'opus'})

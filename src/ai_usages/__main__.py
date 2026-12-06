@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import traceback
 
 from . import notify
 from .collectors import Collector
@@ -40,15 +41,28 @@ def cmd_status(args):
     return 0
 
 
+def tick(collector, state, last, force, refresh_command):
+    """One update: collect, save the snapshot, post if the text changed. Returns what is shown."""
+    now = time.time()
+    providers = collector.collect(now, force=force)
+    write_json(os.path.join(state, 'snapshot.json'), {'generated_at': now, 'providers': providers})
+    shown = notify.render(providers, now)
+    if shown != last and notify.post(*shown, refresh_command=refresh_command):
+        return shown
+    return last  # unchanged, or the post failed: the next tick retries
+
+
 def cmd_run(args):
     state = state_dir()
-    lock = open(os.path.join(state, 'run.lock'), 'w')
+    lock = open(os.path.join(state, 'run.lock'), 'a')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        lock.close()
         print('ai-usages is already running', file=sys.stderr)
         return 1
     if not notify.available():
+        lock.close()
         print('termux-notification not found: pkg install termux-api (and the Termux:API app)', file=sys.stderr)
         return 1
     with open(os.path.join(state, 'run.pid'), 'w') as handle:
@@ -65,14 +79,13 @@ def cmd_run(args):
     collector.agy.every = collector.codex.live_every = collector.claude.live_every = args.poll_interval
     last, force = None, True
     try:
+        notify.wake(True)
         while True:
-            now = time.time()
-            providers = collector.collect(now, force=force)
-            write_json(os.path.join(state, 'snapshot.json'), {'generated_at': now, 'providers': providers})
-            shown = notify.render(providers, now)
-            if shown != last:
-                notify.post(*shown, refresh_command=refresh_command)
-                last = shown
+            try:
+                last = tick(collector, state, last, force, refresh_command)
+            except Exception:
+                traceback.print_exc()
+                sys.stderr.flush()
             force = False
             deadline = time.time() + args.interval
             while time.time() < deadline:
@@ -84,31 +97,54 @@ def cmd_run(args):
     except KeyboardInterrupt:
         pass
     finally:
-        notify.remove()
         try:
-            os.unlink(os.path.join(state, 'run.pid'))
-        except OSError:
-            pass
+            notify.remove()
+        finally:
+            try:
+                notify.wake(False)
+            finally:
+                try:
+                    os.unlink(os.path.join(state, 'run.pid'))
+                except OSError:
+                    pass
+                lock.close()
     return 0
 
 
+def lock_held(state):
+    """True while a `run` loop holds run.lock (the pid file alone can be stale)."""
+    try:
+        handle = open(os.path.join(state, 'run.lock'))
+    except OSError:
+        return False
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return False
+
+
 def running_pid(state):
+    """The running loop's pid, or None when no loop holds run.lock."""
+    if not lock_held(state):
+        return None
     try:
         with open(os.path.join(state, 'run.pid')) as handle:
-            pid = int(handle.read().strip())
-        os.kill(pid, 0)
-        return pid
+            return int(handle.read().strip())
     except (OSError, ValueError):
         return None
 
 
+STOP_TIMEOUT = 10
+
+
 def cmd_start(args):
     state = state_dir()
-    if running_pid(state):
+    if lock_held(state):
         print('already running')
         return 0
-    if shutil.which('termux-wake-lock'):
-        subprocess.run(['termux-wake-lock'], stdin=subprocess.DEVNULL, check=False)
     with open(os.path.join(state, 'run.log'), 'a') as log:
         subprocess.Popen([sys.executable, '-I', '-B', ENTRY, 'run'], stdin=subprocess.DEVNULL,
                          stdout=log, stderr=log, start_new_session=True)
@@ -117,13 +153,23 @@ def cmd_start(args):
 
 
 def cmd_stop(args):
-    pid = running_pid(state_dir())
+    state = state_dir()
+    pid = running_pid(state)
     if not pid:
+        notify.wake(False)  # releases a wake lock left by a loop that was killed outright
         print('not running')
         return 0
-    os.kill(pid, signal.SIGTERM)
-    if shutil.which('termux-wake-unlock'):
-        subprocess.run(['termux-wake-unlock'], stdin=subprocess.DEVNULL, check=False)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + STOP_TIMEOUT
+    while lock_held(state):
+        if time.monotonic() >= deadline:
+            print(f'pid {pid} did not stop within {STOP_TIMEOUT} s', file=sys.stderr)
+            return 1
+        time.sleep(0.1)
+    notify.wake(False)
     print('stopped')
     return 0
 
@@ -135,7 +181,9 @@ def claude_settings():
     return os.path.join(base, 'settings.json')
 
 
-SCRIPT = re.compile(r'^python3?(?: -[A-Za-z]+)* (\S+\.py)$')
+# Run in-process only what already runs isolated (`python3 -I`, optionally -B) from a plain path;
+# anything else keeps its own interpreter, flags, sys.path and site-packages via --command.
+SCRIPT = re.compile(r'^python3((?: -[IB]+)+) ([\w./+-]+\.py)$')
 
 
 def wrapped_command(original):
@@ -145,15 +193,17 @@ def wrapped_command(original):
     if not isinstance(command, str) or not command.strip():
         return f'{tee} --none'
     match = SCRIPT.match(command.strip())
-    if match:
-        return f'{tee} --script {match.group(1)}'
+    if match and 'I' in match.group(1):
+        return f'{tee} --script {match.group(2)}'
     return f'{tee} --command {shlex.quote(command)}'
 
 
 def write_settings(path, settings):
-    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o600
-    write_json(path, settings)
-    os.chmod(path, mode)
+    """Write through a symlinked settings file, keeping the link and the target's mode."""
+    target = os.path.realpath(path)
+    mode = os.stat(target).st_mode & 0o777 if os.path.exists(target) else 0o600
+    write_json(target, settings)
+    os.chmod(target, mode)
 
 
 def cmd_install_hook(args):
@@ -227,12 +277,12 @@ def install_agy(record):
         return 'agy: already installed'
     if isinstance(current, dict) and str(current.get('command') or '').strip():
         return f'agy: has its own statusLine command ({current["command"]}); left alone'
-    record['agy'] = {'original_statusLine': current}
     shutil.copy2(path, path + '.bak-ai-usages')
     new = dict(current) if isinstance(current, dict) else {}
     new.update({'type': 'command', 'command': agy_command(), 'enabled': True})
     settings['statusLine'] = new
     write_settings(path, settings)
+    record['agy'] = {'original_statusLine': current}
     return f'agy: status line set in {path} (backup .bak-ai-usages)'
 
 
@@ -270,13 +320,21 @@ def codex_edit(text, items):
 
 
 def write_text(path, text):
-    mode = os.stat(path).st_mode & 0o777
-    directory = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(prefix='.tmp-', dir=directory)
-    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-        handle.write(text)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    """Replace the file's text atomically, through a symlink, keeping its mode."""
+    target = os.path.realpath(path)
+    mode = os.stat(target).st_mode & 0o777
+    fd, tmp = tempfile.mkstemp(prefix='.tmp-', dir=os.path.dirname(target))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def install_codex(record):
@@ -289,9 +347,12 @@ def install_codex(record):
         return f'codex: {error}; skipped'
     if original == CODEX_ITEMS:
         return 'codex: already in order'
+    try:
+        shutil.copy2(path, path + '.bak-ai-usages')
+        write_text(path, new)
+    except OSError as error:
+        return f'codex: {error}; skipped'
     record['codex'] = {'original_status_line': original}
-    shutil.copy2(path, path + '.bak-ai-usages')
-    write_text(path, new)
     return f'codex: [tui] status_line = {json.dumps(CODEX_ITEMS)} (backup .bak-ai-usages)'
 
 
@@ -315,8 +376,10 @@ def cmd_install_statuslines(args):
     path = os.path.join(state_dir(), 'statuslines.json')
     record = read_json(path) or {}
     for step in (install_agy, install_codex):
-        print(step(record))
-    write_json(path, record)
+        try:
+            print(step(record))
+        finally:
+            write_json(path, record)  # after each step, so a later failure keeps this one's restore record
     return 0
 
 
@@ -336,7 +399,7 @@ def main(argv=None):
     run = sub.add_parser('run')
     run.add_argument('--interval', type=int, default=30, help='seconds between local checks (default 30)')
     run.add_argument('--poll-interval', type=int, default=180,
-                     help='seconds between live usage reads of each CLI (default 180)')
+                     help='seconds between live usage reads of each CLI (default 180; 0 turns live reads off)')
     run.set_defaults(func=cmd_run)
     sub.add_parser('start').set_defaults(func=cmd_start)
     sub.add_parser('stop').set_defaults(func=cmd_stop)

@@ -9,7 +9,9 @@ Wired by `ai-usages install-claude-hook` as
 Claude pipes the session JSON on stdin. Only the numeric `rate_limits` fields are
 saved, to <state>/claude.json, and only when at least one window has a numeric
 `used_percentage`: a new session reports no `rate_limits` until the server
-answers, and must not erase the last known values. The original status line then
+answers, and must not erase the last known values. Each window is merged with the
+saved one (`merge_window`), so an idle session redrawing older cached numbers
+cannot replace newer ones, and the file is rewritten only when a value changes. The original status line then
 receives the same stdin, in this process for a Python script (no second
 interpreter start). Saving never breaks the status line.
 
@@ -25,6 +27,7 @@ import tempfile
 import time
 
 WINDOWS = ('five_hour', 'seven_day')
+SAME_WINDOW = 3600  # resets this close are one window: /usage may print only the hour ("4pm")
 
 
 def known(value):
@@ -45,6 +48,59 @@ def capture(data, now):
     return saved
 
 
+def reading(record, name):
+    """{'used', 'resets_at', 'captured_at'} for one window of a saved record, or None without a used value."""
+    if not isinstance(record, dict) or not isinstance(record.get(name), dict):
+        return None
+    window = record[name]
+    if not known(window.get('used_percentage')):
+        return None
+    captured = window.get('captured_at', record.get('captured_at'))
+    return {'used': window['used_percentage'],
+            'resets_at': window.get('resets_at') if known(window.get('resets_at')) else None,
+            'captured_at': captured if known(captured) else None}
+
+
+def merge_window(a, b):
+    """The reading to keep of two readings of the same window (either may be None).
+
+    A reset more than SAME_WINDOW later is a newer window and wins. Within one window
+    the higher percentage wins, because usage never decreases until the reset. Without
+    both reset times, or on a tie, the newer reading wins.
+    """
+    if a is None or b is None:
+        return a if b is None else b
+    newer = b if (b['captured_at'] or 0) >= (a['captured_at'] or 0) else a
+    if a['resets_at'] is None or b['resets_at'] is None:
+        return newer
+    if abs(a['resets_at'] - b['resets_at']) > SAME_WINDOW:
+        return a if a['resets_at'] > b['resets_at'] else b
+    if a['used'] != b['used']:
+        return a if a['used'] > b['used'] else b
+    return newer
+
+
+def merge(old, new):
+    """The record to save: per window, the reading merge_window keeps."""
+    merged, stamps = {}, []
+    for name in WINDOWS:
+        kept = merge_window(reading(old, name), reading(new, name))
+        if kept is None:
+            continue
+        merged[name] = {'used_percentage': kept['used'], 'captured_at': kept['captured_at']}
+        if kept['resets_at'] is not None:
+            merged[name]['resets_at'] = kept['resets_at']
+        if kept['captured_at'] is not None:
+            stamps.append(kept['captured_at'])
+    merged['captured_at'] = max(stamps, default=None)
+    return merged
+
+
+def values(record):
+    return {name: (window['used'], window['resets_at']) if window else None
+            for name in WINDOWS for window in [reading(record, name)]}
+
+
 def save(text, now):
     try:
         record = capture(json.loads(text), now)
@@ -54,11 +110,20 @@ def save(text, now):
         return
     directory = os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages')
     os.makedirs(directory, mode=0o700, exist_ok=True)
+    path = os.path.join(directory, 'claude.json')
+    try:
+        with open(path, encoding='utf-8') as handle:
+            old = json.load(handle)
+    except (OSError, ValueError):
+        old = None
+    record = merge(old, record)
+    if isinstance(old, dict) and values(record) == values(old):
+        return  # a redraw repeating (or lowering) known values: keep when they were first seen
     fd, tmp = tempfile.mkstemp(prefix='.tmp-claude-', dir=directory)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             json.dump(record, handle)
-        os.replace(tmp, os.path.join(directory, 'claude.json'))
+        os.replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -69,7 +134,7 @@ def save(text, now):
 
 def render(argv, text):
     if len(argv) == 2 and argv[0] == '--script':
-        sys.stdin = io.StringIO(text)
+        sys.stdin = io.TextIOWrapper(io.BytesIO(text.encode('utf-8')), encoding='utf-8')
         sys.argv = [argv[1]]
         runpy.run_path(argv[1], run_name='__main__')
     elif len(argv) == 2 and argv[0] == '--command':

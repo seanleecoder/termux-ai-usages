@@ -80,16 +80,35 @@ def available():
     return shutil.which('termux-notification') is not None
 
 
+TIMEOUT = 30  # Termux:API can hang while its app is paused or killed
+
+
+def call(command):
+    """Run a Termux:API command; True when it exits 0. Never raises on a hang or a missing tool."""
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=TIMEOUT, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
 def post(title, content, refresh_command=None):
+    """Show or update the notification; True when termux-notification succeeded."""
     command = ['termux-notification', '--id', NOTIFICATION_ID, '--ongoing', '--alert-once',
                '--priority', 'low', '--title', title, '--content', content]
     if refresh_command:
         command += ['--button1', 'Refresh', '--button1-action', refresh_command]
-    subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, timeout=30, check=False)
+    return call(command)
 
 
 def remove():
     if shutil.which('termux-notification-remove'):
-        subprocess.run(['termux-notification-remove', NOTIFICATION_ID], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        call(['termux-notification-remove', NOTIFICATION_ID])
+
+
+def wake(lock):
+    """termux-wake-lock (True) or termux-wake-unlock (False), when installed."""
+    name = 'termux-wake-lock' if lock else 'termux-wake-unlock'
+    if shutil.which(name):
+        call([name])

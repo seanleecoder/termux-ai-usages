@@ -20,6 +20,7 @@ import subprocess
 import time
 
 from .agy_statusline import window_of
+from .claude_tee import merge_window, reading
 from .state import read_json
 
 
@@ -59,15 +60,19 @@ def tool(name):
 
 # Claude Code ---------------------------------------------------------------
 
-def claude(state):
+CLAUDE_WINDOWS = (('five_hour', '5h'), ('seven_day', '7d'))
+
+
+def claude(state, record=None):
     """Usage saved by claude_tee.py from Claude Code's statusLine input."""
-    record = read_json(os.path.join(state, 'claude.json'))
+    if record is None:
+        record = read_json(os.path.join(state, 'claude.json'))
     provider = {'id': 'claude', 'name': 'CC', 'captured_at': None, 'windows': [], 'note': None}
     if not isinstance(record, dict):
         provider['note'] = 'no data yet: run a Claude Code turn'
         return provider
     provider['captured_at'] = record.get('captured_at') if known(record.get('captured_at')) else None
-    for key, label in (('five_hour', '5h'), ('seven_day', '7d')):
+    for key, label in CLAUDE_WINDOWS:
         limit = record.get(key) if isinstance(record.get(key), dict) else {}
         provider['windows'].append({
             'label': label,
@@ -151,6 +156,7 @@ class Claude:
         return windows, None
 
     def collect(self, now, force=False):
+        """Per window, the live or saved reading that merge_window keeps (a stale redraw cannot win)."""
         if self.live_every and (force or self.live_checked_at is None
                                 or now - self.live_checked_at >= self.live_every):
             self.live_checked_at = now
@@ -158,17 +164,24 @@ class Claude:
             if windows:
                 self.live_provider = {'id': 'claude', 'name': 'CC', 'captured_at': now,
                                       'windows': windows, 'note': None}
-        saved = claude(self.state)
+        record = read_json(os.path.join(self.state, 'claude.json'))
         live = self.live_provider
-        if live and (saved['captured_at'] is None or live['captured_at'] >= saved['captured_at']):
-            provider = dict(live)
-        elif saved['captured_at'] is None and self.live_error:
-            return dict(saved, note=self.live_error)
-        else:
-            provider = saved
-        if self.live_error and provider['windows']:
-            provider['note'] = self.live_error
-        return provider
+        kept = {}
+        for key, label in CLAUDE_WINDOWS:
+            live_reading = None
+            for window in live['windows'] if live else []:
+                if window['label'] == label and known(window['used']):
+                    live_reading = {'used': window['used'], 'resets_at': window['resets_at'],
+                                    'captured_at': live['captured_at']}
+            kept[label] = merge_window(reading(record, key), live_reading)
+        if not any(kept.values()):
+            saved = claude(self.state, record)
+            return dict(saved, note=self.live_error) if self.live_error else saved
+        stamps = [r['captured_at'] for r in kept.values() if r and r['captured_at'] is not None]
+        return {'id': 'claude', 'name': 'CC', 'captured_at': max(stamps, default=None),
+                'windows': [{'label': label, 'used': r['used'] if r else None,
+                             'resets_at': r['resets_at'] if r else None} for label, r in kept.items()],
+                'note': self.live_error}
 
 
 # Codex ---------------------------------------------------------------------
@@ -281,6 +294,19 @@ def codex_live_events(result, now):
     return events
 
 
+def rpc_reply(line):
+    """(result, error) when `line` is the reply to request 1, else None (other or undecodable lines)."""
+    try:
+        reply = json.loads(line)
+    except ValueError:  # includes UnicodeDecodeError
+        return None
+    if not isinstance(reply, dict) or reply.get('id') != 1:
+        return None
+    if 'error' in reply:
+        return None, 'codex rate-limit read refused'
+    return reply.get('result'), None
+
+
 def codex_rate_limits(command=None, timeout=30):
     """(result, error): one `account/rateLimits/read` over the app server's stdio JSON-RPC.
 
@@ -289,7 +315,7 @@ def codex_rate_limits(command=None, timeout=30):
     command = list(command) if command else [tool('codex'), 'app-server']
     try:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as error:
         return None, f'codex app-server failed: {type(error).__name__}'
     try:
@@ -297,26 +323,36 @@ def codex_rate_limits(command=None, timeout=30):
                          'params': {'clientInfo': {'name': 'ai-usages', 'version': '0.1'}}},
                         {'method': 'initialized'},
                         {'id': 1, 'method': 'account/rateLimits/read', 'params': None}):
-            process.stdin.write(json.dumps(message) + '\n')
+            process.stdin.write(json.dumps(message).encode() + b'\n')
         process.stdin.flush()
+        # Raw reads into our own buffer: select() only sees the pipe, so a line already
+        # pulled into a Python buffer would otherwise wait for the deadline.
+        fd, buffer, eof = process.stdout.fileno(), b'', False
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([process.stdout], [], [], max(0.0, min(1.0, deadline - time.monotonic())))
-            if not ready:
-                if process.poll() is not None:
-                    break
-                continue
-            line = process.stdout.readline()
-            if not line:
+        while True:
+            while b'\n' in buffer:
+                line, buffer = buffer.split(b'\n', 1)
+                found = rpc_reply(line)
+                if found is not None:
+                    return found
+            if eof:
                 break
-            try:
-                reply = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(reply, dict) and reply.get('id') == 1:
-                if 'error' in reply:
-                    return None, 'codex rate-limit read refused'
-                return reply.get('result'), None
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            ready, _, _ = select.select([fd], [], [], min(1.0, left))
+            if not ready and process.poll() is not None:
+                ready, _, _ = select.select([fd], [], [], 0)  # bytes written just before exit
+                if not ready:
+                    break
+            if ready:
+                chunk = os.read(fd, 65536)
+                if chunk:
+                    buffer += chunk
+                else:
+                    eof = True
+                    if buffer:
+                        buffer += b'\n'  # a last reply without a newline
         return None, 'codex app-server gave no rate limits'
     except OSError as error:
         return None, f'codex app-server failed: {type(error).__name__}'
@@ -437,9 +473,12 @@ class Codex:
             self.cold_done = True
             self.cold_scan()
         provider = {'id': 'codex', 'name': 'CX', 'captured_at': None, 'windows': [], 'note': None}
-        event = self.events.get('codex') or max(self.events.values(), default=None, key=lambda e: e[0])
+        # The newest event of the main bucket (no limit_id, or 'codex'; a tie goes to 'codex'),
+        # and another bucket only when there is none.
+        preferred = [self.events[key] for key in PREFERRED if key in self.events]
+        event = max(preferred or self.events.values(), default=None, key=lambda e: (e[0], e[1] == 'codex'))
         if event is None:
-            provider['note'] = 'no data yet: run a Codex turn'
+            provider['note'] = self.live_error or 'no data yet: run a Codex turn'
             return provider
         provider['captured_at'], _, provider['windows'] = event
         provider['note'] = self.live_error
@@ -510,7 +549,8 @@ class Antigravity:
     While an agy session runs, its status line saves the quota (agy-statusline.json);
     that is used when it is at most `every` seconds old. Otherwise `agy -p /usage`
     runs, at most every `every` seconds. A forced refresh always runs agy. The last
-    good answer is kept when a run fails.
+    good answer is kept when a run fails. `every` 0 turns agy runs off, as for Claude
+    and Codex; the saved status line is then used at any age.
     """
 
     def __init__(self, every=180, command=None, timeout=60, state=None):
@@ -536,17 +576,20 @@ class Antigravity:
         if not self.state:
             return None
         provider = agy_statusline_provider(read_json(os.path.join(self.state, 'agy-statusline.json')))
-        if provider is None or not 0 <= now - provider['captured_at'] <= self.every:
+        if provider is None:
+            return None
+        # No lower bound: a record written while Claude and Codex were being read is newer than `now`.
+        if self.every and now - provider['captured_at'] > self.every:
             return None
         return provider
 
     def collect(self, now, force=False):
-        fresh = None if force else self.from_statusline(now)
+        fresh = None if force and self.every else self.from_statusline(now)
         if fresh is not None:
             current = self.providers[0]['captured_at'] if self.providers else None
             if current is None or fresh['captured_at'] >= current:
                 self.providers, self.error = [fresh], None
-        elif force or self.checked_at is None or now - self.checked_at >= self.every:
+        elif self.every and (force or self.checked_at is None or now - self.checked_at >= self.every):
             self.checked_at = now
             providers, self.error = self.run()
             if providers:

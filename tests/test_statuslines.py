@@ -137,6 +137,39 @@ class InstallStatuslinesTest(unittest.TestCase):
         self.assertEqual(read_json(self.agy)['statusLine']['command'], 'mine.sh')
         self.assertEqual(read(self.codex), 'model = "m"\n')
 
+    def test_symlinked_configs_stay_links(self):
+        dotfiles = os.path.join(self.tmp.name, 'dotfiles')
+        os.makedirs(dotfiles)
+        targets = {self.agy: os.path.join(dotfiles, 'agy.json'), self.codex: os.path.join(dotfiles, 'config.toml')}
+        with open(targets[self.agy], 'w') as handle:
+            json.dump({'model': 'x'}, handle)
+        with open(targets[self.codex], 'w') as handle:
+            handle.write(CODEX_TOML)
+        for link, target in targets.items():
+            os.symlink(target, link)
+        self.quiet(cli.cmd_install_statuslines)
+        self.assertTrue(read_json(targets[self.agy])['statusLine']['command'].endswith('agy_statusline.py'))
+        self.assertIn('"context-used"', read(targets[self.codex]))
+        self.quiet(cli.cmd_uninstall_statuslines)
+        for link, target in targets.items():
+            self.assertEqual(os.readlink(link), target)
+        self.assertEqual(read_json(targets[self.agy]), {'model': 'x'})
+        self.assertNotIn('"context-used"', read(targets[self.codex]))
+
+    def test_codex_failure_keeps_the_agy_restore_record(self):
+        with open(self.agy, 'w') as handle:
+            json.dump({'model': 'x'}, handle)
+        with open(self.codex, 'w') as handle:
+            handle.write(CODEX_TOML)
+        with mock.patch.object(cli, 'write_text', side_effect=PermissionError('read-only')):
+            out = self.quiet(cli.cmd_install_statuslines)
+        self.assertIn('codex: read-only; skipped', out)
+        record = read_json(os.path.join(self.tmp.name, 'state', 'statuslines.json'))
+        self.assertEqual(sorted(record), ['agy'])
+        self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertEqual(read_json(self.agy), {'model': 'x'})
+        self.assertEqual(read(self.codex), CODEX_TOML)
+
 
 if __name__ == '__main__':
     unittest.main()
