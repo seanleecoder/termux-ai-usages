@@ -114,9 +114,3 @@ def remove():
     if shutil.which('termux-notification-remove'):
         call(['termux-notification-remove', NOTIFICATION_ID], min(CLEANUP_TIMEOUT, TIMEOUT))
 
-
-def wake(lock):
-    """termux-wake-lock (True) or termux-wake-unlock (False), when installed."""
-    name = 'termux-wake-lock' if lock else 'termux-wake-unlock'
-    if shutil.which(name):
-        call([name], TIMEOUT if lock else min(CLEANUP_TIMEOUT, TIMEOUT))

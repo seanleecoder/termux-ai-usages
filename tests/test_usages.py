@@ -623,12 +623,10 @@ class NotifyTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {'PATH': os.path.dirname(fake) + os.pathsep + os.environ['PATH']}):
             self.assertFalse(notify.post('t', 'c'))
 
-    def test_remove_and_wake_never_raise(self):
+    def test_remove_never_raises(self):
         with mock.patch('shutil.which', return_value='/bin/x'), \
                 mock.patch('subprocess.run', side_effect=subprocess.TimeoutExpired('x', 30)):
             notify.remove()
-            notify.wake(True)
-            notify.wake(False)
 
 
 class RunLoopTest(TempState):
@@ -652,7 +650,6 @@ class RunLoopTest(TempState):
             mocks = {
                 'post': patches.enter_context(mock.patch.object(notify, 'post', side_effect=post or (lambda *a, **k: True))),
                 'remove': patches.enter_context(mock.patch.object(notify, 'remove', side_effect=remove)),
-                'wake': patches.enter_context(mock.patch.object(notify, 'wake')),
             }
             patches.enter_context(mock.patch.object(notify, 'available', return_value=available))
             patches.enter_context(mock.patch.object(cli, 'Collector', return_value=collector))
@@ -684,7 +681,7 @@ class RunLoopTest(TempState):
             self.run_loop(1, remove=RuntimeError('remove hung'))
         self.assertFalse(os.path.exists(os.path.join(self.state, 'run.pid')))
 
-    def test_wake_lock_follows_the_loop(self):
+    def test_missing_notification_tool_exits_before_the_loop(self):
         with tempfile.TemporaryDirectory() as fallback, open(os.path.join(fallback, 'run.lock'), 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with mock.patch.dict(os.environ, {'AI_USAGES_STATE': fallback}):
@@ -692,14 +689,15 @@ class RunLoopTest(TempState):
                 patcher.start()
                 try:
                     _, mocks, _ = self.run_loop(1)
-                    self.assertEqual(mocks['wake'].call_args_list, [mock.call(True), mock.call(False)])
+                    mocks['remove'].assert_called_once_with()
                     self.assertEqual(os.environ['AI_USAGES_STATE'], self.state)
                     code, mocks, err = self.run_loop(1, available=False)
                 finally:
                     patcher.stop()
         self.assertEqual(code, 1)
         self.assertIn('termux-notification not found', err)
-        mocks['wake'].assert_not_called()
+        mocks['post'].assert_not_called()
+        mocks['remove'].assert_not_called()
 
 
 DAEMON = """import fcntl, os, signal, sys, time
@@ -724,21 +722,18 @@ RUN_DAEMON = """import sys
 sys.path.insert(0, sys.argv[1])
 from ai_usages import __main__ as cli
 cli.notify.CLEANUP_TIMEOUT = 0.2
-wake = cli.notify.wake
-def ready(on):
-    wake(on)
-    if on:
+tick = cli.tick
+def ready(*args):
+    try:
+        return tick(*args)
+    finally:
         print('ready', flush=True)
-cli.notify.wake = ready
+cli.tick = ready
 sys.exit(cli.main(['run', '--poll-interval', '0']))
 """
 
 
 class StartStopTest(TempState):
-    def setUp(self):
-        super().setUp()
-        self.wake = self.enterContext(mock.patch.object(notify, 'wake'))  # never touch the real wake lock
-
     def spawn(self, script, args, ready='ready', env=None):
         child = subprocess.Popen([sys.executable, '-I', '-B', '-c', script, os.path.join(ROOT, 'src'), *args],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
@@ -769,10 +764,8 @@ class StartStopTest(TempState):
             handle.write(f'{os.getpid()}\n')  # alive, same uid, but not the loop
         self.assertIsNone(cli.running_pid(self.state))
         with mock.patch.object(cli.os, 'kill') as kill:
-            self.wake.side_effect = lambda _: self.assertTrue(cli.lock_held(self.state))
             self.assertEqual(self.quiet(cli.cmd_stop), (0, 'not running\n'))
         kill.assert_not_called()
-        self.wake.assert_called_once_with(False)  # a leaked wake lock is still released
 
     def test_stop_waits_until_the_loop_has_exited(self):
         child = self.daemon(0.3)
@@ -780,7 +773,6 @@ class StartStopTest(TempState):
         self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
         self.assertFalse(cli.lock_held(self.state))
         self.assertEqual(child.wait(5), 0)
-        self.wake.assert_not_called()
 
     def test_stop_reports_a_loop_that_does_not_exit(self):
         self.daemon(-1)
@@ -833,27 +825,29 @@ class StartStopTest(TempState):
             self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
         self.assertEqual(stop.call_count, 1)
         self.assertEqual(cli.running_pid(self.state), replacement.pid)
-        self.wake.assert_not_called()
 
     def test_stop_allows_hung_cleanup_to_finish(self):
         markers = os.path.join(self.tmp.name, 'cleanup')
-        for name in ('termux-notification', 'termux-notification-remove', 'termux-wake-unlock'):
+        # The wake-lock tools exist only to show that the loop never calls them.
+        for name in ('termux-notification', 'termux-notification-remove', 'termux-wake-lock', 'termux-wake-unlock'):
             path = os.path.join(self.tmp.name, name)
             with open(path, 'w') as handle:
                 handle.write(f'#!{sys.executable}\n')
                 if name != 'termux-notification':
                     handle.write(f'import time\nwith open({markers!r}, "a") as out:\n'
-                                 f'    print({name!r}, file=out)\ntime.sleep(30)\n')
+                                 f'    print({name!r}, file=out)\n')
+                if name == 'termux-notification-remove':
+                    handle.write('time.sleep(30)\n')
             os.chmod(path, 0o700)
 
-        self.assertGreater(cli.STOP_TIMEOUT, 2 * notify.CLEANUP_TIMEOUT + collectors.CODEX_EXIT_TIMEOUT)
+        self.assertGreater(cli.STOP_TIMEOUT, notify.CLEANUP_TIMEOUT + collectors.CODEX_EXIT_TIMEOUT)
         env = dict(os.environ, PATH=self.tmp.name, CODEX_HOME=self.tmp.name)
         daemon = self.spawn(RUN_DAEMON, [], env=env)
         with mock.patch.object(cli, 'STOP_TIMEOUT', 2):
             self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
         self.assertEqual(daemon.wait(5), 0)
         with open(markers) as handle:
-            self.assertEqual(handle.read().splitlines(), ['termux-notification-remove', 'termux-wake-unlock'])
+            self.assertEqual(handle.read().splitlines(), ['termux-notification-remove'])
         self.assertFalse(cli.lock_held(self.state))
         self.assertFalse(os.path.exists(os.path.join(self.state, 'run.pid')))
 
