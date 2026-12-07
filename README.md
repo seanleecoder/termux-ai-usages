@@ -17,6 +17,69 @@ Every number is the percent **used**. `?` means unknown (never shown as 0%),
 the affected window. In the title, `–` is a window
 that has reset and `⚠` marks a window at 80% or more (also in the lines).
 
+This is an unofficial tool, not affiliated with or endorsed by Anthropic,
+OpenAI, Google or xAI. Claude Code, Codex, Antigravity, Gemini and Grok are
+trademarks of their owners.
+
+## Requirements
+
+- Android with [Termux](https://termux.dev) and the **Termux:API** app. Install
+  both from the same source (for example both from F-Droid): apps from
+  different sources are signed differently and cannot talk to each other. Allow notifications for Termux:API (Android 13 and later ask).
+- `pkg install python termux-api git`. Python 3.11 or later.
+- Any of the CLIs you use, signed in: `claude`, `codex`, `agy`, `grok`. Each
+  one is optional: a tool that is not installed and has left no data is not
+  shown. They are looked for on PATH, then in `~/.local/bin`.
+
+## Setup
+
+```sh
+git clone https://github.com/seanleecoder/termux-ai-usages ~/termux-ai-usages
+mkdir -p ~/.local/bin
+ln -s ~/termux-ai-usages/ai-usages ~/.local/bin/ai-usages
+# If ~/.local/bin is not on PATH yet (it is not on a fresh Termux):
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && . ~/.bashrc
+
+ai-usages status                # print once
+ai-usages install-claude-hook   # optional: also read Claude's statusLine (see below)
+ai-usages start                 # background loop; the log is in ~/.local/state/ai-usages/run.log
+ai-usages stop
+```
+
+The loop takes no wake lock: it pauses while the phone sleeps and updates as
+soon as it wakes, so the notification is current whenever you look at it. The
+notification's **Refresh** button forces an immediate update of every tool.
+Set Termux's battery usage to Unrestricted so Android does not stop it.
+
+`start` and `run` (the same loop in the foreground) take:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--interval SECONDS` | 30 | how often local files are checked and the notification updated |
+| `--poll-interval SECONDS` | 180 | how often each CLI is asked for live usage; 0 turns live reads off |
+
+Before upgrading or moving a checkout with a running notifier, stop it with
+that checkout's `ai-usages stop` and start it again afterwards. After moving
+the checkout, run `install-claude-hook` and `install-statuslines` again: they
+re-point the existing hooks at the new location.
+
+### Start at boot
+
+Install the Termux:Boot app (from the same source as Termux) and open it once.
+Under Termux:Boot, PATH lacks your shell's additions, so the boot script sets
+it:
+
+```sh
+mkdir -p ~/.termux/boot
+cat > ~/.termux/boot/ai-usages <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+# Add the folders your CLIs are installed in, e.g. ~/.npm-global/bin or ~/.bun/bin.
+export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:$PATH"
+ai-usages start
+EOF
+chmod +x ~/.termux/boot/ai-usages
+```
+
 ## Sources
 
 | Tool | Where the numbers come from | Fresh when |
@@ -24,39 +87,57 @@ that has reset and `⚠` marks a window at 80% or more (also in the lines).
 | Claude Code | `claude -p /usage --no-session-persistence` every 3 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by `claude_tee.py` from the statusLine input | always |
 | Codex | `account/rateLimits/read` via `codex app-server` every 3 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
 | Antigravity | Gemini quota from the agy status line while a session runs, otherwise `agy -p /usage` every 3 minutes (no conversation is saved) | always |
-| Grok Build | `grok usage --json` every 3 minutes. Shown when `grok` is installed: `?` with a note until a signed-in poll succeeds (signed out, failing or polling disabled), then the last reading. The reported plan period is shown in short form, such as `1mo` or `7d`. | on a successful poll |
+| Grok Build | `grok usage --json` every 3 minutes: `?` with a note until a signed-in poll succeeds (signed out, failing or polling disabled), then the last reading. The reported plan period is shown in short form, such as `1mo` or `7d`. | on a successful poll |
 
-Only the percentages and reset times are kept, in `~/.local/state/ai-usages/`.
-Prompts, history and credential files are never read.
+A tool whose CLI is missing still shows what it saved earlier (Claude's
+statusLine record, Codex's session logs, agy's status line), without live
+reads. If nothing at all is found, the notification says so.
 
-## Setup
+These are not documented, stable interfaces: the `/usage` text of `claude` and
+`agy`, the `codex app-server` JSON-RPC, `grok usage --json` and the statusLine
+inputs can change with any CLI update. A changed format shows up as `?` or a
+note such as `gave no usage`, never as a wrong 0%.
 
-Needs the Termux:API app and `pkg install termux-api`.
+## Privacy and security
 
-```sh
-ln -s ~/src/personal/termux-ai-usages/ai-usages ~/.local/bin/ai-usages
-ai-usages status                # print once
-ai-usages install-claude-hook   # wrap Claude's statusLine (backup: settings.json.bak-ai-usages)
-ai-usages start                 # background loop
-ai-usages stop
-```
+Nothing is sent anywhere by ai-usages itself. The CLIs it runs use your
+existing sign-ins and make their own network requests, as they do when you use
+them.
 
-The loop takes no wake lock: it pauses while the phone sleeps and updates as
-soon as it wakes, so the notification is current whenever you look at it.
+- **Reads:** the stdout of `claude -p /usage`, `codex app-server`,
+  `agy -p /usage` and `grok usage --json`; the JSON that Claude Code and agy
+  pass to their status line; and Codex's session logs
+  (`~/.codex/sessions/` and `~/.codex/archived_sessions/`). Those logs contain
+  your prompts: they are scanned locally for `rate_limits` lines only, and
+  nothing else from them is kept or shown. Credential files are never opened.
+- **Writes**, in `~/.local/state/ai-usages/` (directory 0700, JSON files 0600):
+  `claude.json` and `agy-statusline.json` (usage numbers and reset times, for
+  agy every quota bucket's numbers), `snapshot.json` (what the notification
+  shows), `claude-hook.json` and `statuslines.json` (your original statusLine
+  settings, to restore them), `run.log` (errors, which can include file
+  paths; rotated to `run.log.1` above 1 MiB) and lock and PID files.
+- **Changes your configuration** only through the install commands:
+  `install-claude-hook` edits `~/.claude/settings.json` and
+  `install-statuslines` edits `~/.gemini/antigravity-cli/settings.json` and
+  `~/.codex/config.toml`. Each first saves a copy beside the original as
+  `*.bak-ai-usages`. These copies hold everything the original holds (for
+  example an `env` block) and are not deleted on uninstall.
+- **Runs:** the four CLIs (from the state directory, never your project
+  directory), `termux-notification`, and, through the Claude hook, your
+  original status line command, through the shell exactly as Claude Code would.
+- The ongoing notification can be visible on the lock screen. Hide it in
+  Android's notification settings for Termux:API if that matters to you.
 
-Before upgrading an older checkout with a running notifier, stop it with that
-checkout's `ai-usages stop` and start it again after upgrading.
+To report a security problem, see [SECURITY.md](SECURITY.md).
 
-`install-claude-hook` keeps the existing status line output unchanged and
-`uninstall-claude-hook` restores it. Re-running agent-config's
-`install-statusline.py` replaces the wrapper; run `install-claude-hook` again.
+## Claude Code statusLine hook
 
-The notification's **Refresh** button forces an immediate update, including
-Antigravity and Grok Build. To start at boot, install Termux:Boot and add
-`~/.termux/boot/ai-usages` containing `ai-usages start`. Set Termux's battery
-usage to Unrestricted so Android does not pause it.
-Under Termux:Boot, PATH lacks your shell's additions: the CLIs are found on
-PATH or in `~/.local/bin`.
+`install-claude-hook` wraps Claude Code's `statusLine` command so each redraw
+also saves the plan usage it receives. The status line output stays exactly
+the same, and `uninstall-claude-hook` restores the original setting. If
+`~/.claude/settings.json` does not exist yet, it is created. Any tool that
+later rewrites `statusLine` replaces the wrapper; run `install-claude-hook`
+again. Without the hook, Claude usage still comes from `claude -p /usage`.
 
 ## Matching status lines
 
@@ -71,10 +152,42 @@ ai-usages uninstall-statuslines
   countdown from 50%). An existing custom command is left alone.
 - **Codex** can only show built-in items, so its `[tui] status_line` is set to
   the same order: `project-name, five-hour-limit, weekly-limit, context-used`.
-  Codex still uses its own labels.
+  Codex still uses its own labels. The line must already exist, on one line,
+  in `~/.codex/config.toml`; add it first if it does not:
+
+  ```toml
+  [tui]
+  status_line = ["project-name"]
+  ```
+
+## Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AI_USAGES_STATE` | `~/.local/state/ai-usages` | state directory |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's settings, as Claude Code uses it |
+| `CODEX_HOME` | `~/.codex` | Codex's sessions and config, as Codex uses it |
+
+## Troubleshooting
+
+- `ai-usages status` prints what the notification would show, with each
+  tool's note.
+- `~/.local/state/ai-usages/run.log` has the background loop's errors.
+- No notification: check that `termux-notification --content test` shows one.
+  If it hangs, Termux:API is missing, from another source than Termux, or not
+  allowed to post notifications.
+- A tool is missing: run `command -v claude codex agy grok` in the shell that
+  starts ai-usages (for boot, that is the PATH in the boot script).
 
 ## Tests
 
 ```sh
 python3 -B -m unittest discover -s tests
 ```
+
+One test compares the wrapped Claude statusLine byte for byte with a real
+statusline script; it runs when `AI_USAGES_CLAUDE_STATUSLINE` names one.
+
+## License
+
+[MIT](LICENSE)
