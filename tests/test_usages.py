@@ -588,13 +588,26 @@ class GrokTest(TempState):
         provider = collectors.grok_provider(data, NOW)
         self.assertEqual(provider['windows'], [{'label': 'plan', 'used': 0, 'resets_at': None}])
         self.assertEqual(provider['note'], 'partial usage data')
-        for label in ('weekly', 'daily'):
-            with self.subTest(label=label):
-                provider = collectors.grok_provider({'status': 'ok', 'period': label, 'usedPercent': 100}, NOW)
+        for period, label in (('weekly', '7d'), ('daily', '1d'), ([], 'plan'), ({}, 'plan')):
+            with self.subTest(period=period):
+                provider = collectors.grok_provider({'status': 'ok', 'period': period, 'usedPercent': 100}, NOW)
                 self.assertEqual(provider['windows'], [{'label': label, 'used': 100, 'resets_at': None}])
+        for value in (False, {}, [], ''):
+            with self.subTest(partialFailure=value):
+                self.assertIsNone(collectors.grok_provider(dict(GROK_OUTPUT, partialFailure=value), NOW)['note'])
+        # A numeric reset is not guessed as seconds or milliseconds; the reading is kept.
+        provider = collectors.grok_provider(dict(GROK_OUTPUT, resetsAt=1797638400), NOW)
+        self.assertEqual(provider['windows'], [{'label': '1mo', 'used': 12.25, 'resets_at': None}])
+
+    def test_keeps_usage_above_100_percent(self):
+        for value in (100.5, 125):
+            with self.subTest(value=value):
+                provider = collectors.grok_provider(dict(GROK_OUTPUT, usedPercent=value, resetsAt=None), NOW)
+                self.assertEqual(provider['windows'], [{'label': '1mo', 'used': value, 'resets_at': None}])
+        self.assertEqual(notify.render([provider], NOW), ('GB 125⚠', 'GB: 1mo 125%⚠'))
 
     def test_rejects_unusable_usage(self):
-        for value in (None, True, '12', -1, 150, float('nan'), float('inf')):
+        for value in (None, True, '12', -1, float('nan'), float('inf'), float('-inf')):
             with self.subTest(value=value):
                 self.assertIsNone(collectors.grok_provider(dict(GROK_OUTPUT, usedPercent=value), NOW))
         for data in ([], {'status': 'ok'}, dict(GROK_OUTPUT, status='error')):
@@ -609,7 +622,7 @@ class GrokTest(TempState):
             self.assertIsNone(grok.collect(NOW, force=True))
             with open(executable, 'w') as script:
                 script.write(f'#!{sys.executable}\nimport os, sys\n'
-                             f'assert os.getcwd() == {self.state!r}\n'
+                             f'assert os.path.realpath(os.getcwd()) == {os.path.realpath(self.state)!r}\n'
                              'assert sys.argv[1:] == ["usage", "--json"]\n'
                              'assert sys.stdin.read() == ""\n'
                              f'print({json.dumps(GROK_OUTPUT)!r})\n')
@@ -645,11 +658,11 @@ class GrokTest(TempState):
             self.assertEqual(grok.collect(NOW + 1001), reading)
 
     def test_cli_errors_have_generic_notes(self):
-        for source, note in [('print("private-detail")', 'grok usage gave no plan data'),
-                             ('raise SystemExit("private-detail")', 'grok usage failed (exit 1)'),
-                             ('import time; time.sleep(10)', 'grok usage failed: TimeoutExpired')]:
+        for source, note, timeout in [('print("private-detail")', 'grok usage gave no plan data', 10),
+                                      ('raise SystemExit("private-detail")', 'grok usage failed (exit 1)', 10),
+                                      ('import time; time.sleep(10)', 'grok usage failed: TimeoutExpired', 1)]:
             with self.subTest(note=note):
-                grok = collectors.Grok(self.state, command=[sys.executable, '-c', source], timeout=1)
+                grok = collectors.Grok(self.state, command=[sys.executable, '-c', source], timeout=timeout)
                 provider = grok.collect(NOW)
                 self.assertEqual((provider['windows'], provider['note']), ([], note))
 
@@ -662,7 +675,7 @@ with open(sys.argv[1], 'w') as handle:
 print(sys.argv[2])
 '''
         grok = collectors.Grok(self.state, command=[sys.executable, '-c', stub, pid_path, json.dumps(GROK_OUTPUT)],
-                               timeout=3)
+                               timeout=5)
         try:
             self.assertEqual(grok.collect(NOW), collectors.grok_provider(GROK_OUTPUT, NOW))
         finally:

@@ -12,6 +12,7 @@ history, paths and credentials are never read into the result.
 import datetime
 import glob
 import json
+import math
 import os
 import re
 import select
@@ -640,27 +641,28 @@ class Antigravity:
 
 # Grok Build ----------------------------------------------------------------
 
+GROK_PERIODS = {'monthly': '1mo', 'weekly': '7d', 'daily': '1d'}
+
+
 def grok_provider(data, now):
     """Normalize the single plan window from `grok usage --json`."""
     if not isinstance(data, dict) or data.get('status') != 'ok':
         return None
     used = data.get('usedPercent')
-    if not known(used) or not 0 <= used <= 100:
+    # Above 100 is kept as reported (overage), like the Claude and Codex readings.
+    if not known(used) or not math.isfinite(used) or used < 0:
         return None
     period = data.get('period')
-    if period == 'monthly':
-        label = '1mo'
-    else:
-        label = period if period in ('weekly', 'daily') else 'plan'
+    label = GROK_PERIODS.get(period, 'plan') if isinstance(period, str) else 'plan'
     return {'id': 'grok', 'name': 'GB', 'captured_at': now,
             'windows': [{'label': label, 'used': used, 'resets_at': iso_epoch(data.get('resetsAt'))}],
-            'note': 'partial usage data' if data.get('partialFailure') is not None else None}
+            'note': 'partial usage data' if data.get('partialFailure') else None}
 
 
 class Grok:
     """Poll the signed-in Grok plan and keep the last good reading between polls."""
 
-    def __init__(self, state, every=180, command=None, timeout=15):
+    def __init__(self, state, every=180, command=None, timeout=30):
         self.state, self.every, self.timeout = state, every, timeout
         self.command = list(command) if command else None
         self.checked_at = None
@@ -669,7 +671,8 @@ class Grok:
 
     def run(self, command, now):
         # A Grok background service can inherit stdout. A file lets run() wait for
-        # the CLI alone and kill only that child on timeout or interruption.
+        # the CLI alone and kill only that child on timeout or interruption. Such a
+        # service must not write to stdout, or its output would mix with the JSON.
         try:
             with tempfile.TemporaryFile(dir=self.state) as output:
                 result = subprocess.run(command, cwd=self.state, stdin=subprocess.DEVNULL, stdout=output,

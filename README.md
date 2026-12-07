@@ -24,7 +24,7 @@ that has reset and `⚠` marks a window at 80% or more (also in the lines).
 | Claude Code | `claude -p /usage --no-session-persistence` every 3 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by `claude_tee.py` from the statusLine input | always |
 | Codex | `account/rateLimits/read` via `codex app-server` every 3 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
 | Antigravity | Gemini quota from the agy status line while a session runs, otherwise `agy -p /usage` every 3 minutes (no conversation is saved) | always |
-| Grok Build | `grok usage --json` every 3 minutes while signed in. Shows the plan period reported by Grok, such as `1mo` for monthly. | on a successful poll |
+| Grok Build | `grok usage --json` every 3 minutes. Shown when `grok` is installed: `?` with a note until a signed-in poll succeeds (signed out, failing or polling disabled), then the last reading. The reported plan period is shown in short form, such as `1mo` or `7d`. | on a successful poll |
 
 Only the percentages and reset times are kept, in `~/.local/state/ai-usages/`.
 Prompts, history and credential files are never read.
@@ -55,6 +55,8 @@ The notification's **Refresh** button forces an immediate update, including
 Antigravity and Grok Build. To start at boot, install Termux:Boot and add
 `~/.termux/boot/ai-usages` containing `ai-usages start`. Set Termux's battery
 usage to Unrestricted so Android does not pause it.
+Under Termux:Boot, PATH lacks your shell's additions: the CLIs are found on
+PATH or in `~/.local/bin`.
 
 ## Matching status lines
 
