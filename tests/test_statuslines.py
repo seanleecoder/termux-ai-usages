@@ -19,7 +19,8 @@ def read(path):
         return handle.read()
 
 
-STATUSLINE = os.path.expanduser('~/src/personal/agent-config/toolkit/statusline/claude-statusline.py')
+# Optional: a Claude Code statusline script whose format agy_statusline.py should match.
+STATUSLINE = os.environ.get('AI_USAGES_CLAUDE_STATUSLINE', '')
 
 
 def agy_payload(**quota):
@@ -51,7 +52,7 @@ class AgyStatuslineTest(unittest.TestCase):
         out = self.run_script(agy).stdout
         self.assertEqual(out, 'ai-usages · 5h 34% · 7d 61% ↻3d · ctx 42%\n'.replace('ai-usages', '\033[36mai-usages\033[0m')
                          .replace('61%', '\033[33m61%\033[0m'))
-        if os.path.exists(STATUSLINE):
+        if os.path.isfile(STATUSLINE):
             direct = subprocess.run([sys.executable, '-I', STATUSLINE], input=json.dumps(claude),
                                     capture_output=True, text=True, timeout=30).stdout
             # Claude's countdown comes from resets_at; strip it and compare the rest.
@@ -125,6 +126,19 @@ class InstallStatuslinesTest(unittest.TestCase):
         self.quiet(cli.cmd_uninstall_statuslines)
         self.assertEqual(read_json(self.agy), agy_original)
         self.assertIn('status_line = ["five-hour-limit", "weekly-limit", "project-name"]\n', read(self.codex))
+
+    def test_moved_checkout_agy_command_is_updated_and_restorable(self):
+        original = {'model': 'x'}
+        with open(self.agy, 'w') as handle:
+            json.dump(original, handle)
+        old = os.path.join(self.tmp.name, 'old checkout', 'agy_statusline.py')
+        with mock.patch.object(cli, 'AGY_STATUSLINE', old):
+            self.quiet(cli.cmd_install_statuslines)
+        self.assertIn('old checkout', read_json(self.agy)['statusLine']['command'])
+        self.assertIn('updated to this checkout', self.quiet(cli.cmd_install_statuslines))
+        self.assertEqual(read_json(self.agy)['statusLine']['command'], cli.agy_command())
+        self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertEqual(read_json(self.agy), original)
 
     def test_leaves_other_agy_command_alone(self):
         with open(self.agy, 'w') as handle:

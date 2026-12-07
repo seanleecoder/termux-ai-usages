@@ -5,6 +5,7 @@ import json
 import os
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -23,6 +24,11 @@ from ai_usages import __main__ as cli, claude_tee, collectors, notify  # noqa: E
 from ai_usages.state import read_json  # noqa: E402
 
 NOW = 1_796_540_000.0
+
+
+def read(path):
+    with open(path, encoding='utf-8') as handle:
+        return handle.read()
 
 
 def codex_line(stamp, primary=7.0, secondary=98.0, limit_id='codex', prompt=None):
@@ -55,8 +61,12 @@ class TempState(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
 
+# Optional: a real statusline script to compare byte for byte with its wrapped output.
+STATUSLINE = os.environ.get('AI_USAGES_CLAUDE_STATUSLINE', '')
+
+
 class ClaudeTeeTest(TempState):
-    STATUSLINE = os.path.expanduser('~/src/personal/agent-config/toolkit/statusline/claude-statusline.py')
+    STATUSLINE = STATUSLINE
 
     def session(self, limits=True):
         data = {'workspace': {'current_dir': '/secret/project/path', 'project_dir': '/secret/project'},
@@ -146,7 +156,7 @@ class ClaudeTeeTest(TempState):
         cache = read_json(os.path.join(self.state, 'claude.json'))
         self.assertEqual([cache[name]['used_percentage'] for name in claude_tee.WINDOWS], [30, 40])
 
-    @unittest.skipUnless(os.path.exists(STATUSLINE), 'claude-statusline.py not present')
+    @unittest.skipUnless(os.path.isfile(STATUSLINE), 'set AI_USAGES_CLAUDE_STATUSLINE to a statusline script')
     def test_output_identical_to_original_statusline(self):
         for stdin in (self.session(), self.session(limits=False), 'not json'):
             direct = subprocess.run([sys.executable, '-I', self.STATUSLINE], input=stdin,
@@ -164,6 +174,15 @@ class ClaudeTeeTest(TempState):
     def test_none_mode_prints_nothing(self):
         result = self.run_tee(['--none'], self.session())
         self.assertEqual((result.returncode, result.stdout), (0, ''))
+
+    def test_script_passes_stdin_and_output_through(self):
+        script = os.path.join(self.tmp.name, 'echo.py')
+        with open(script, 'w') as handle:
+            handle.write('import sys\nsys.stdout.write("[" + sys.stdin.read() + "]")\n')
+        for stdin in (self.session(), 'not json', ''):
+            with self.subTest(stdin=stdin[:10]):
+                result = self.run_tee(['--script', script], stdin)
+                self.assertEqual((result.returncode, result.stdout), (0, f'[{stdin}]'))
 
     def test_script_can_read_stdin_buffer(self):
         script = os.path.join(self.tmp.name, 'sl.py')
@@ -261,7 +280,7 @@ class ClaudeLiveTest(TempState):
         self.assertEqual(live.collect(NOW + 120)['windows'][0]['used'], 4)  # a later window wins
 
     def test_no_reset_redraw_can_take_over_when_live_read_expires(self):
-        live = collectors.Claude(self.state)
+        live = collectors.Claude(self.state, command=['fake-claude'])
         with mock.patch.object(live, 'run', side_effect=[
                 ([{'label': '5h', 'used': 45, 'resets_at': None}], None),
                 (None, 'live read failed')]):
@@ -274,7 +293,7 @@ class ClaudeLiveTest(TempState):
         reset = NOW + 86400
         claude_tee.save(json.dumps({'rate_limits': {'seven_day': {'used_percentage': 96.4, 'resets_at': reset}}}),
                         NOW - 2 * 86400)
-        live = collectors.Claude(self.state)
+        live = collectors.Claude(self.state, command=['fake-claude'])
         short = {'label': '5h', 'used': 11, 'resets_at': NOW + 1800}
         weekly = {'label': '7d', 'used': 96, 'resets_at': reset}
         with mock.patch.object(live, 'run', side_effect=[([short], None), ([short, weekly], None), ([short], None)]):
@@ -372,7 +391,8 @@ class CodexTest(unittest.TestCase):
         self.assertEqual(self.codex.collect(NOW)['windows'][0]['used'], 11)
 
     def test_no_logs_reports_no_data(self):
-        provider = self.codex.collect(NOW)
+        with mock.patch.object(collectors, 'tool', return_value='/bin/codex'):
+            provider = self.codex.collect(NOW)
         self.assertEqual(provider['windows'], [])
         self.assertIn('no data', provider['note'])
 
@@ -492,7 +512,7 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(collectors.agy_windows('Claude and GPT models\tWeekly Limit Remaining\t90%\t2026-12-13T07:03:50Z\n'), [])
 
     def test_failure_keeps_last_good_and_notes_error(self):
-        agy = collectors.Antigravity(every=1)
+        agy = collectors.Antigravity(every=1, command=['fake-agy'])
         with mock.patch.object(agy, 'run', return_value=(collectors.agy_windows(AGY_OUTPUT), None)):
             self.assertEqual(agy.collect(NOW)[0]['captured_at'], NOW)
         with mock.patch.object(agy, 'run', return_value=(None, 'agy failed: TimeoutExpired')):
@@ -501,7 +521,7 @@ class AntigravityTest(unittest.TestCase):
         self.assertIn('TimeoutExpired', providers[0]['note'])
 
     def test_caches_between_calls(self):
-        agy = collectors.Antigravity(every=180)
+        agy = collectors.Antigravity(every=180, command=['fake-agy'])
         with mock.patch.object(agy, 'run', return_value=(collectors.agy_windows(AGY_OUTPUT), None)) as run:
             agy.collect(NOW)
             agy.collect(NOW + 60)
@@ -525,7 +545,7 @@ class AntigravityStatuslineTest(TempState):
                 'gemini-5h': {'remaining_fraction': 0.9, 'reset_in_seconds': 600}}}, handle)
 
     def agy(self):
-        agy = collectors.Antigravity(every=180, state=self.state)
+        agy = collectors.Antigravity(every=180, state=self.state, command=['fake-agy'])
         run = self.enterContext(mock.patch.object(agy, 'run', return_value=(collectors.agy_windows(AGY_OUTPUT), None)))
         return agy, run
 
@@ -686,6 +706,79 @@ print(sys.argv[2])
                 pass
 
 
+class MissingCliTest(TempState):
+    """Tools that are not installed are hidden unless they left data; bad output never raises."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.tmp.name, 'home')
+        self.bin = os.path.join(self.home, '.local', 'bin')
+        os.makedirs(self.bin)
+        self.codex_home = os.path.join(self.home, '.codex')
+        self.enterContext(mock.patch.dict(os.environ, {'HOME': self.home, 'PATH': os.path.join(self.tmp.name, 'none')}))
+
+    def collect(self):
+        return collectors.Collector(self.state, codex_home=self.codex_home).collect(NOW, force=True)
+
+    def test_nothing_installed_shows_one_hint(self):
+        self.assertEqual(self.collect(), [])
+        title, content = notify.render([], NOW)
+        self.assertEqual(title, 'ai-usages')
+        self.assertIn('No supported CLI found', content)
+
+    def test_saved_data_keeps_a_tool_visible_without_its_cli(self):
+        claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 20}}}), NOW - 60)
+        day = os.path.join(self.codex_home, 'sessions', time.strftime('%Y/%m/%d', time.localtime(NOW)))
+        os.makedirs(day)
+        with open(os.path.join(day, 'rollout-a.jsonl'), 'w') as handle:
+            handle.write(codex_line('2026-12-06T08:00:00Z', primary=30))
+        with open(os.path.join(self.state, 'agy-statusline.json'), 'w') as handle:  # older than the poll interval
+            json.dump({'captured_at': NOW - 3600, 'quota': {'gemini-5h': {'remaining_fraction': 0.5}}}, handle)
+        providers = self.collect()
+        self.assertEqual([(p['name'], p['windows'][0]['used'], p['note']) for p in providers],
+                         [('CC', 20, None), ('CX', 30, None), ('AGY', 50.0, None)])
+
+    def test_tool_needs_an_executable_file(self):
+        local = os.path.join(self.bin, 'claude')
+        self.assertIsNone(collectors.tool('claude'))
+        os.makedirs(os.path.join(self.bin, 'agy'))
+        self.assertIsNone(collectors.tool('agy'))
+        with open(local, 'w') as handle:
+            handle.write('#!/bin/sh\n')
+        os.chmod(local, 0o600)
+        self.assertIsNone(collectors.tool('claude'))
+        os.chmod(local, 0o700)
+        self.assertEqual(collectors.tool('claude'), local)
+
+    def fake(self, source):
+        script = os.path.join(self.tmp.name, 'fake.py')
+        with open(script, 'w') as handle:
+            handle.write(f'import json, os, sys\njson.dump(os.getcwd(), open({os.path.join(self.tmp.name, "cwd.json")!r}, "w"))\n'
+                         + source)
+        return [sys.executable, script]
+
+    def test_undecodable_output_is_a_note_not_an_exception(self):
+        command = self.fake('sys.stdout.buffer.write(b"\\xff\\xfe Current session: 5% used\\n")\n')
+        provider = collectors.Claude(self.state, command=command).collect(NOW)
+        self.assertEqual(provider['windows'], [])
+        self.assertIn('no usage', provider['note'])
+        (provider,) = collectors.Antigravity(command=command, state=self.state).collect(NOW)
+        self.assertIn('no usage', provider['note'])
+
+    def test_codex_and_agy_run_in_the_state_directory(self):
+        self.assertNotEqual(os.path.realpath(os.getcwd()), os.path.realpath(self.state))
+        cwd = os.path.join(self.tmp.name, 'cwd.json')
+        collectors.Antigravity(command=self.fake(''), state=self.state).collect(NOW)
+        self.assertEqual(os.path.realpath(read_json(cwd)), os.path.realpath(self.state))
+        os.unlink(cwd)
+        collectors.codex_rate_limits(self.fake(''), timeout=5, cwd=self.state)
+        self.assertEqual(os.path.realpath(read_json(cwd)), os.path.realpath(self.state))
+        with mock.patch.object(collectors, 'tool', return_value='/bin/codex'), \
+                mock.patch.object(collectors, 'codex_rate_limits', return_value=(None, 'x')) as live:
+            collectors.Codex(self.codex_home, state=self.state).collect(NOW)
+        live.assert_called_once_with(cwd=self.state)
+
+
 class RenderTest(unittest.TestCase):
     def provider(self, ident, name, windows, captured_at=NOW, note=None):
         return {'id': ident, 'name': name, 'captured_at': captured_at, 'windows': windows, 'note': note}
@@ -771,6 +864,7 @@ class RunLoopTest(TempState):
             patches.enter_context(mock.patch.object(cli, 'Collector', return_value=collector))
             patches.enter_context(mock.patch.object(cli, 'tick', side_effect=tick))
             patches.enter_context(mock.patch.object(cli.time, 'time', side_effect=lambda: clock[0]))
+            patches.enter_context(mock.patch.object(cli, 'clock', side_effect=lambda: clock[0]))
             patches.enter_context(mock.patch.object(cli.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)))
             patches.enter_context(mock.patch.object(cli.signal, 'signal'))
             code = cli.cmd_run(argparse.Namespace(interval=30, poll_interval=poll_interval))
@@ -810,6 +904,21 @@ class RunLoopTest(TempState):
         code, mocks, err = self.run_loop(2, collect=collect)
         self.assertIn('boom', err)
         mocks['post'].assert_called_once()
+
+    def test_repeated_error_is_logged_once(self):
+        results = [RuntimeError('boom'), RuntimeError('boom'), RuntimeError('other'), self.PROVIDERS]
+        def collect(*args, **kwargs):
+            result = results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        _, mocks, err = self.run_loop(4, collect=collect)
+        self.assertEqual((err.count('RuntimeError: boom'), err.count('RuntimeError: other')), (1, 1))
+        mocks['post'].assert_called_once()
+
+    def test_boot_clock_counts_forward(self):
+        first = cli.clock()
+        self.assertGreaterEqual(cli.clock(), first)
 
     def test_cleanup_runs_when_remove_fails(self):
         with self.assertRaises(RuntimeError):
@@ -987,6 +1096,44 @@ class StartStopTest(TempState):
         self.assertFalse(os.path.exists(os.path.join(self.state, 'run.pid')))
 
 
+class StartCommandTest(TempState):
+    def start(self, *argv, available=True):
+        with mock.patch.object(notify, 'available', return_value=available), \
+                mock.patch.object(cli.subprocess, 'Popen') as popen, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(['start', *argv])
+        return code, popen, err.getvalue()
+
+    def test_missing_notification_tool_fails_before_spawning(self):
+        code, popen, err = self.start(available=False)
+        self.assertEqual(code, 1)
+        self.assertIn('termux-notification not found', err)
+        popen.assert_not_called()
+
+    def test_spawns_in_state_directory_with_intervals(self):
+        code, popen, _ = self.start('--interval', '20', '--poll-interval', '0')
+        self.assertEqual(code, 0)
+        command = popen.call_args.args[0]
+        self.assertEqual(command[-5:], ['run', '--interval', '20', '--poll-interval', '0'])
+        self.assertEqual(popen.call_args.kwargs['cwd'], self.state)
+
+    def test_large_log_is_rotated(self):
+        log = os.path.join(self.state, 'run.log')
+        with open(log, 'w') as handle:
+            handle.write('x' * (cli.LOG_LIMIT + 1))
+        self.start()
+        self.assertEqual(os.path.getsize(log + '.1'), cli.LOG_LIMIT + 1)
+        self.assertEqual(os.path.getsize(log), 0)
+
+    def test_rejects_bad_intervals_and_shows_version(self):
+        for argv in (['--interval', '0'], ['--poll-interval', '-1']):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                cli.main(['start', *argv])
+        with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()) as out:
+            cli.main(['--version'])
+        self.assertEqual(out.getvalue().strip(), f'ai-usages {collectors.__version__}')
+
+
 class HookInstallTest(TempState):
     def setUp(self):
         super().setUp()
@@ -1055,6 +1202,37 @@ class HookInstallTest(TempState):
         self.assertIn('claude_tee.py', read_json(real)['statusLine']['command'])
         self.quiet(cli.cmd_uninstall_hook)
         self.assertEqual((os.readlink(self.settings), read_json(real)), (real, {'model': 'opus'}))
+
+    def test_install_creates_missing_settings(self):
+        shutil.rmtree(self.config)
+        self.assertEqual(self.quiet(cli.cmd_install_hook), 0)
+        self.assertTrue(read_json(self.settings)['statusLine']['command'].endswith('--none'))
+        self.assertEqual(oct(os.stat(self.settings).st_mode & 0o777), '0o600')
+        self.assertEqual(oct(os.stat(self.config).st_mode & 0o777), '0o700')
+        self.assertFalse(os.path.exists(self.settings + '.bak-ai-usages'))
+        self.quiet(cli.cmd_uninstall_hook)
+        self.assertEqual(read_json(self.settings), {})
+
+    def test_corrupt_settings_are_never_overwritten(self):
+        with open(self.settings, 'w') as handle:
+            handle.write('{"model": ')
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.quiet(cli.cmd_install_hook), 1)
+        self.assertEqual(read(self.settings), '{"model": ')
+
+    def test_moved_checkout_is_repointed_from_the_original(self):
+        original = {'type': 'command', 'command': 'bash ~/sl.sh'}
+        self.write_settings({'statusLine': original})
+        old = os.path.join(self.tmp.name, 'old', 'claude_tee.py')
+        with mock.patch.object(cli, 'TEE', old):
+            self.quiet(cli.cmd_install_hook)
+        self.assertIn(old, read_json(self.settings)['statusLine']['command'])
+        self.assertEqual(self.quiet(cli.cmd_install_hook), 0)
+        command = read_json(self.settings)['statusLine']['command']
+        self.assertEqual(command, cli.wrapped_command(original))
+        self.assertEqual(command.count('claude_tee.py'), 1)
+        self.quiet(cli.cmd_uninstall_hook)
+        self.assertEqual(read_json(self.settings), {'statusLine': original})
 
     def test_uninstall_without_statusline_removes_key(self):
         self.write_settings({'model': 'opus'})

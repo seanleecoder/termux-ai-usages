@@ -25,7 +25,7 @@ import tomllib
 import traceback
 from contextlib import contextmanager, suppress
 
-from . import notify
+from . import __version__, notify
 from .collectors import CODEX_EXIT_TIMEOUT, Collector
 from .state import read_json, state_dir, write_json
 
@@ -72,6 +72,21 @@ def publish_pid(state):
                 os.unlink(path)
 
 
+def clock():
+    """Seconds that keep counting while the device sleeps and never jump back.
+
+    CLOCK_BOOTTIME (Linux, Android) does both. Elsewhere the wall clock is the fallback:
+    time.monotonic() stops during suspend, which would delay the update after a wake.
+    """
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.time()
+
+
+NO_NOTIFICATION = 'termux-notification not found: pkg install termux-api (and the Termux:API app)'
+
+
 def cmd_run(args):
     state = state_dir()
     with open(os.path.join(state, 'run.lock'), 'a') as lock:
@@ -79,7 +94,7 @@ def cmd_run(args):
             print('ai-usages is already running or busy starting or stopping', file=sys.stderr)
             return 1
         if not notify.available():
-            print('termux-notification not found: pkg install termux-api (and the Termux:API app)', file=sys.stderr)
+            print(NO_NOTIFICATION, file=sys.stderr)
             return 1
         return run_locked(args, state)
 
@@ -100,22 +115,26 @@ def run_locked(args, state):
     collector = Collector(state)
     collector.agy.every = collector.codex.live_every = collector.claude.live_every = args.poll_interval
     collector.grok.every = args.poll_interval
-    last, force = None, True
-    # No wake lock: the loop pauses while the device sleeps, and the wall-clock
-    # deadline below makes it update as soon as the device wakes.
+    last, force, last_error = None, True, None
+    # No wake lock: the loop pauses while the device sleeps, and the boot-clock
+    # deadline below (it counts sleep) makes it update as soon as the device wakes.
     with publish_pid(state):
         try:
             while True:
                 try:
                     last = tick(collector, state, last, force, refresh_command)
+                    last_error = None
                 except Exception:
-                    traceback.print_exc()
-                    sys.stderr.flush()
+                    error = traceback.format_exc()
+                    if error != last_error:  # the same failure every tick would fill run.log: print it once
+                        print(error, end='', file=sys.stderr, flush=True)
+                    last_error = error
                 force = False
-                deadline = time.time() + args.interval
-                while time.time() < deadline:
+                deadline = clock() + args.interval
+                while clock() < deadline:
                     if os.path.exists(refresh):
-                        os.unlink(refresh)
+                        with suppress(FileNotFoundError):
+                            os.unlink(refresh)
                         force = True
                         break
                     time.sleep(1)
@@ -238,6 +257,9 @@ def stop_owner(state, owner, signaler):
             os.close(fd)
 
 
+LOG_LIMIT = 1024 * 1024
+
+
 def cmd_start(args):
     state = state_dir()
     if lock_held(state):
@@ -246,10 +268,20 @@ def cmd_start(args):
             return 1
         print('already running')
         return 0
-    with open(os.path.join(state, 'run.log'), 'a') as log:
-        subprocess.Popen([sys.executable, '-I', '-B', ENTRY, 'run'], stdin=subprocess.DEVNULL,
-                         stdout=log, stderr=log, start_new_session=True)
-    print(f'started; log: {os.path.join(state, "run.log")}')
+    if not notify.available():
+        print(NO_NOTIFICATION, file=sys.stderr)
+        return 1
+    path = os.path.join(state, 'run.log')
+    with suppress(FileNotFoundError):
+        if os.path.getsize(path) > LOG_LIMIT:
+            os.replace(path, path + '.1')  # keep one previous log
+    command = [sys.executable, '-I', '-B', ENTRY, 'run',
+               '--interval', str(args.interval), '--poll-interval', str(args.poll_interval)]
+    with open(path, 'a') as log:
+        # The state directory as cwd: the daemon never holds the caller's directory open.
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True, cwd=state)
+    print(f'started; log: {path}')
     return 0
 
 
@@ -312,24 +344,50 @@ def write_settings(path, settings):
     write_json(target, settings, mode=mode)
 
 
+def script_path(command, name):
+    """The script path when `command` is `python3 <flags> <path ending in name> ...`, else None."""
+    try:
+        args = shlex.split(command) if isinstance(command, str) else []
+    except ValueError:
+        return None
+    for arg in args[1:]:
+        if not arg.startswith('-'):
+            return arg if os.path.basename(arg) == name else None
+    return None
+
+
 def cmd_install_hook(args):
     path = claude_settings()
-    settings = read_json(path)
+    fresh = not os.path.lexists(path)
+    settings = {} if fresh else read_json(path)
     if not isinstance(settings, dict):
         print(f'cannot read {path} as a JSON object', file=sys.stderr)
         return 1
     current = settings.get('statusLine')
+    record_path = os.path.join(state_dir(), 'claude-hook.json')
     if isinstance(current, dict) and 'claude_tee.py' in str(current.get('command', '')):
-        print('already installed')
+        if script_path(current.get('command'), 'claude_tee.py') == TEE:
+            print('already installed')
+            return 0
+        # The hook points at another checkout (moved or deleted): rebuild it from the saved original.
+        record = read_json(record_path)
+        if not isinstance(record, dict) or 'original_statusLine' not in record:
+            print('statusLine runs another claude_tee.py and no restore record exists; left unchanged', file=sys.stderr)
+            return 1
+        settings['statusLine'] = dict(current, command=wrapped_command(record['original_statusLine']))
+        write_settings(path, settings)
+        print(f'updated to this checkout: {settings["statusLine"]["command"]}')
         return 0
-    record = os.path.join(state_dir(), 'claude-hook.json')
-    write_json(record, {'original_statusLine': current})
-    shutil.copy2(path, path + '.bak-ai-usages')
+    write_json(record_path, {'original_statusLine': current})
+    if fresh:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    else:
+        shutil.copy2(path, path + '.bak-ai-usages')
     new = dict(current) if isinstance(current, dict) else {'type': 'command'}
     new['command'] = wrapped_command(current)
     settings['statusLine'] = new
     write_settings(path, settings)
-    print(f'installed: {new["command"]}\nbackup: {path}.bak-ai-usages')
+    print(f'installed: {new["command"]}' + ('' if fresh else f'\nbackup: {path}.bak-ai-usages'))
     return 0
 
 
@@ -381,6 +439,13 @@ def install_agy(record):
     current = settings.get('statusLine')
     if isinstance(current, dict) and current.get('command') == agy_command():
         return 'agy: already installed'
+    if isinstance(current, dict) and 'agy' in record and script_path(current.get('command'), 'agy_statusline.py'):
+        settings['statusLine'] = dict(current, command=agy_command())  # from a moved or deleted checkout
+        try:
+            write_settings(path, settings)
+        except OSError as error:
+            return f'agy: {error}; skipped'
+        return 'agy: status line updated to this checkout'
     if isinstance(current, dict) and str(current.get('command') or '').strip():
         return f'agy: has its own statusLine command ({current["command"]}); left alone'
     new = dict(current) if isinstance(current, dict) else {}
@@ -401,7 +466,7 @@ def uninstall_agy(record):
     if not isinstance(settings, dict) or 'agy' not in record:
         return 'agy: nothing to restore'
     current = settings.get('statusLine')
-    if not (isinstance(current, dict) and current.get('command') == agy_command()):
+    if not (isinstance(current, dict) and script_path(current.get('command'), 'agy_statusline.py')):
         return 'agy: statusLine changed since install; left alone'
     original = record['agy'].get('original_statusLine')
     if original is None:
@@ -500,17 +565,27 @@ def cmd_uninstall_statuslines(args):
     return 0
 
 
+def seconds(minimum):
+    def parse(text):
+        value = int(text)
+        if value < minimum:
+            raise argparse.ArgumentTypeError(f'must be {minimum} or more')
+        return value
+    return parse
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='ai-usages', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('status').set_defaults(func=cmd_status)
-    run = sub.add_parser('run')
-    run.add_argument('--interval', type=int, default=30, help='seconds between local checks (default 30)')
-    run.add_argument('--poll-interval', type=int, default=180,
-                     help='seconds between live usage reads of each CLI (default 180; 0 turns live reads off)')
-    run.set_defaults(func=cmd_run)
-    sub.add_parser('start').set_defaults(func=cmd_start)
+    for name, func in (('run', cmd_run), ('start', cmd_start)):
+        loop = sub.add_parser(name)
+        loop.add_argument('--interval', type=seconds(1), default=30, help='seconds between local checks (default 30)')
+        loop.add_argument('--poll-interval', type=seconds(0), default=180,
+                          help='seconds between live usage reads of each CLI (default 180; 0 turns live reads off)')
+        loop.set_defaults(func=func)
     sub.add_parser('stop').set_defaults(func=cmd_stop)
     sub.add_parser('install-claude-hook').set_defaults(func=cmd_install_hook)
     sub.add_parser('uninstall-claude-hook').set_defaults(func=cmd_uninstall_hook)

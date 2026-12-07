@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import time
 
+from . import __version__
 from .agy_statusline import window_of
 from .claude_tee import SAME_WINDOW, merge_window, reading
 from .notify import usage_text
@@ -54,12 +55,12 @@ def window_label(minutes):
 
 
 def tool(name):
-    """A CLI's path: PATH first, then ~/.local/bin (absent from PATH under Termux:Boot)."""
-    found = shutil.which(name)
-    if found:
-        return found
-    local = os.path.expanduser(f'~/.local/bin/{name}')
-    return local if os.path.exists(local) else name
+    """A CLI's absolute path: PATH first, then ~/.local/bin (absent from PATH under Termux:Boot).
+
+    None when neither holds an executable file of that name: the tool is not installed.
+    """
+    found = shutil.which(name) or shutil.which(os.path.expanduser(f'~/.local/bin/{name}'))
+    return os.path.abspath(found) if found else None
 
 
 # Claude Code ---------------------------------------------------------------
@@ -181,13 +182,20 @@ class Claude:
         self.live_windows = {}
         self.live_error = None
 
-    def run(self, now):
-        command = self.command or [tool('claude'), '-p', '/usage', '--no-session-persistence']
+    def command_line(self):
+        """The /usage command, or None when Claude Code is not installed."""
+        if self.command:
+            return self.command
+        path = tool('claude')
+        return [path, '-p', '/usage', '--no-session-persistence'] if path else None
+
+    def run(self, command, now):
         env = {key: value for key, value in os.environ.items() if key != 'BUN_OPTIONS'}
         env['TZ'] = 'UTC'
         try:
+            # errors='replace': undecodable output becomes a "gave no usage" note, not an exception.
             result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                    timeout=self.timeout, env=env, cwd=self.state)
+                                    errors='replace', timeout=self.timeout, env=env, cwd=self.state)
         except (OSError, subprocess.TimeoutExpired) as error:
             return None, f'claude /usage failed: {type(error).__name__}'
         windows = claude_usage_windows(result.stdout, now)
@@ -196,11 +204,17 @@ class Claude:
         return windows, None
 
     def collect(self, now, force=False):
-        """Return the merged Claude readings and their individual capture times."""
-        if self.live_every and (force or self.live_checked_at is None
-                                or now - self.live_checked_at >= self.live_every):
+        """Return the merged Claude readings and their individual capture times.
+
+        None when Claude Code is not installed and nothing has been saved: the tool is not used.
+        """
+        command = self.command_line()
+        if command is None:
+            self.live_error = None  # no CLI to poll; the status line's saved values still show
+        elif self.live_every and (force or self.live_checked_at is None
+                                  or now - self.live_checked_at >= self.live_every):
             self.live_checked_at = now
-            windows, self.live_error = self.run(now)
+            windows, self.live_error = self.run(command, now)
             for window in windows or ():
                 if known(window['used']):
                     self.live_windows[window['label']] = dict(window, captured_at=now)
@@ -208,6 +222,8 @@ class Claude:
         kept = {label: merge_claude_usage(reading(record, key), self.live_windows.get(label), now, self.live_every)
                 for key, label in CLAUDE_WINDOWS}
         if not any(kept.values()):
+            if command is None and not isinstance(record, dict):
+                return None
             saved = claude(self.state, record)
             return dict(saved, note=self.live_error) if self.live_error else saved
         stamps = [r['captured_at'] for r in kept.values() if r and r['captured_at'] is not None]
@@ -342,20 +358,21 @@ def rpc_reply(line):
     return reply.get('result'), None
 
 
-def codex_rate_limits(command=None, timeout=30):
+def codex_rate_limits(command=None, timeout=30, cwd=None):
     """(result, error): one `account/rateLimits/read` over the app server's stdio JSON-RPC.
 
     Reads the account's current limits without starting a thread or a model turn.
+    `cwd` keeps the server out of the caller's directory and its project config.
     """
-    command = list(command) if command else [tool('codex'), 'app-server']
+    command = list(command) if command else [tool('codex') or 'codex', 'app-server']
     try:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, start_new_session=True)
+                                   stderr=subprocess.DEVNULL, start_new_session=True, cwd=cwd)
     except OSError as error:
         return None, f'codex app-server failed: {type(error).__name__}'
     try:
         for message in ({'id': 0, 'method': 'initialize',
-                         'params': {'clientInfo': {'name': 'ai-usages', 'version': '0.1'}}},
+                         'params': {'clientInfo': {'name': 'ai-usages', 'version': __version__}}},
                         {'method': 'initialized'},
                         {'id': 1, 'method': 'account/rateLimits/read', 'params': None}):
             process.stdin.write(json.dumps(message).encode() + b'\n')
@@ -417,13 +434,17 @@ class Codex:
     Live: `account/rateLimits/read` through `codex app-server`, at most every
     `live_every` seconds (always on a forced refresh); 0 turns it off. Logs: the
     rollout JSONL files, a backwards scan once per file, then only appended lines.
+    The default live reader needs the codex CLI: without it only the logs are read,
+    and the provider is omitted while they hold no usage.
     """
 
     RECENT_DAYS = 8
 
-    def __init__(self, home=None, live_every=180, live=codex_rate_limits):
+    def __init__(self, home=None, live_every=180, live=None, state=None):
         self.home = home or os.environ.get('CODEX_HOME') or os.path.expanduser('~/.codex')
-        self.live_every, self.live = live_every, live
+        self.live_every = live_every
+        self.needs_cli = live is None
+        self.live = live or (lambda: codex_rate_limits(cwd=state))
         self.live_checked_at = None
         self.live_error = None
         self.files = {}   # path -> (inode, offset of the first unread complete line)
@@ -487,7 +508,13 @@ class Codex:
             if events:
                 return
 
-    def read_live(self, now, force):
+    def installed(self):
+        return not self.needs_cli or tool('codex') is not None
+
+    def read_live(self, now, force, installed):
+        if not installed:
+            self.live_error = None
+            return
         if not self.live_every:
             return
         if not (force or self.live_checked_at is None or now - self.live_checked_at >= self.live_every):
@@ -498,7 +525,8 @@ class Codex:
             self.consider(event)
 
     def collect(self, now, force=False):
-        self.read_live(now, force)
+        installed = self.installed()
+        self.read_live(now, force, installed)
         recent = self.recent_files(now)
         for path in recent:
             self.follow(path)
@@ -513,6 +541,8 @@ class Codex:
         preferred = [self.events[key] for key in PREFERRED if key in self.events]
         event = max(preferred or self.events.values(), default=None, key=lambda e: (e[0], e[1] == 'codex'))
         if event is None:
+            if not installed:
+                return None
             provider['note'] = self.live_error or 'no data yet: run a Codex turn'
             return provider
         provider['captured_at'], _, provider['windows'] = event
@@ -595,11 +625,20 @@ class Antigravity:
         self.providers = []
         self.error = None
 
-    def run(self):
+    def command_line(self):
+        """The /usage command, or None when agy is not installed."""
+        if self.command:
+            return self.command
+        path = tool('agy')
+        return [path, '-p', '/usage'] if path else None
+
+    def run(self, command):
         env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE='true')
         try:
-            result = subprocess.run(self.command or [tool('agy'), '-p', '/usage'], stdin=subprocess.DEVNULL, capture_output=True,
-                                    text=True, timeout=self.timeout, env=env)
+            # The state directory as cwd keeps agy out of the caller's project; errors='replace'
+            # turns undecodable output into a "gave no usage" note instead of an exception.
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    errors='replace', timeout=self.timeout, env=env, cwd=self.state)
         except (OSError, subprocess.TimeoutExpired) as error:
             return None, f'agy failed: {type(error).__name__}'
         providers = agy_windows(result.stdout)
@@ -607,18 +646,26 @@ class Antigravity:
             return None, f'agy /usage gave no usage (exit {result.returncode})'
         return providers, None
 
-    def from_statusline(self, now):
+    def from_statusline(self, now, any_age=False):
         if not self.state:
             return None
         provider = agy_statusline_provider(read_json(os.path.join(self.state, 'agy-statusline.json')))
         if provider is None:
             return None
         # No lower bound: a record written while Claude and Codex were being read is newer than `now`.
-        if self.every and now - provider['captured_at'] > self.every:
+        if self.every and not any_age and now - provider['captured_at'] > self.every:
             return None
         return provider
 
     def collect(self, now, force=False):
+        """The Gemini provider in a list; an empty list when agy is not installed and has saved nothing."""
+        command = self.command_line()
+        if command is None:  # nothing to run: the saved status line is the only source, at any age
+            fresh = self.from_statusline(now, any_age=True)
+            self.error = None
+            if fresh is not None and (not self.providers or fresh['captured_at'] >= self.providers[0]['captured_at']):
+                self.providers = [fresh]
+            return self.providers
         fresh = None if force and self.every else self.from_statusline(now)
         if fresh is not None:
             current = self.providers[0]['captured_at'] if self.providers else None
@@ -626,7 +673,7 @@ class Antigravity:
                 self.providers, self.error = [fresh], None
         elif self.every and (force or self.checked_at is None or now - self.checked_at >= self.every):
             self.checked_at = now
-            providers, self.error = self.run()
+            providers, self.error = self.run(command)
             if providers:
                 for provider in providers:
                     provider['captured_at'] = now
@@ -690,10 +737,10 @@ class Grok:
     def collect(self, now, force=False):
         command = self.command
         if command is None:
-            executable = shutil.which(tool('grok'))
+            executable = tool('grok')
             if executable is None:
                 return None
-            command = [os.path.abspath(executable), 'usage', '--json']
+            command = [executable, 'usage', '--json']
         if self.every and (force or self.checked_at is None or now - self.checked_at >= self.every):
             self.checked_at = now
             provider, self.error = self.run(command, now)
@@ -706,14 +753,13 @@ class Collector:
     def __init__(self, state, codex_home=None, agy=None, grok=None):
         self.state = state
         self.claude = Claude(state)
-        self.codex = Codex(codex_home)
+        self.codex = Codex(codex_home, state=state)
         self.agy = agy or Antigravity(state=state)
         self.grok = grok or Grok(state)
 
     def collect(self, now=None, force=False):
+        """Every provider in display order, without the tools that are not installed and have no data."""
         now = time.time() if now is None else now
-        providers = [self.claude.collect(now, force), self.codex.collect(now, force)] + self.agy.collect(now, force)
-        grok = self.grok.collect(now, force)
-        if grok is not None:
-            providers.append(grok)
-        return providers
+        providers = [self.claude.collect(now, force), self.codex.collect(now, force),
+                     *self.agy.collect(now, force), self.grok.collect(now, force)]
+        return [provider for provider in providers if provider is not None]
