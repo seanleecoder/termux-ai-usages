@@ -18,6 +18,7 @@ import select
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 
 from .agy_statusline import window_of
@@ -637,13 +638,79 @@ class Antigravity:
         return self.providers
 
 
+# Grok Build ----------------------------------------------------------------
+
+def grok_provider(data, now):
+    """Normalize the single plan window from `grok usage --json`."""
+    if not isinstance(data, dict) or data.get('status') != 'ok':
+        return None
+    used = data.get('usedPercent')
+    if not known(used) or not 0 <= used <= 100:
+        return None
+    period = data.get('period')
+    if period == 'monthly':
+        label = '1mo'
+    else:
+        label = period if period in ('weekly', 'daily') else 'plan'
+    return {'id': 'grok', 'name': 'GB', 'captured_at': now,
+            'windows': [{'label': label, 'used': used, 'resets_at': iso_epoch(data.get('resetsAt'))}],
+            'note': 'partial usage data' if data.get('partialFailure') is not None else None}
+
+
+class Grok:
+    """Poll the signed-in Grok plan and keep the last good reading between polls."""
+
+    def __init__(self, state, every=180, command=None, timeout=15):
+        self.state, self.every, self.timeout = state, every, timeout
+        self.command = list(command) if command else None
+        self.checked_at = None
+        self.provider = {'id': 'grok', 'name': 'GB', 'captured_at': None, 'windows': [], 'note': 'no data yet'}
+        self.error = None
+
+    def run(self, command, now):
+        # A Grok background service can inherit stdout. A file lets run() wait for
+        # the CLI alone and kill only that child on timeout or interruption.
+        try:
+            with tempfile.TemporaryFile(dir=self.state) as output:
+                result = subprocess.run(command, cwd=self.state, stdin=subprocess.DEVNULL, stdout=output,
+                                        stderr=subprocess.DEVNULL, timeout=self.timeout)
+                if result.returncode != 0:
+                    return None, f'grok usage failed (exit {result.returncode})'
+                output.seek(0)
+                provider = grok_provider(json.load(output), now)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return None, f'grok usage failed: {type(error).__name__}'
+        except (ValueError, RecursionError):
+            provider = None
+        return (provider, None) if provider is not None else (None, 'grok usage gave no plan data')
+
+    def collect(self, now, force=False):
+        command = self.command
+        if command is None:
+            executable = shutil.which(tool('grok'))
+            if executable is None:
+                return None
+            command = [os.path.abspath(executable), 'usage', '--json']
+        if self.every and (force or self.checked_at is None or now - self.checked_at >= self.every):
+            self.checked_at = now
+            provider, self.error = self.run(command, now)
+            if provider is not None:
+                self.provider = provider
+        return dict(self.provider, note=self.error) if self.error else self.provider
+
+
 class Collector:
-    def __init__(self, state, codex_home=None, agy=None):
+    def __init__(self, state, codex_home=None, agy=None, grok=None):
         self.state = state
         self.claude = Claude(state)
         self.codex = Codex(codex_home)
         self.agy = agy or Antigravity(state=state)
+        self.grok = grok or Grok(state)
 
     def collect(self, now=None, force=False):
         now = time.time() if now is None else now
-        return [self.claude.collect(now, force), self.codex.collect(now, force)] + self.agy.collect(now, force)
+        providers = [self.claude.collect(now, force), self.codex.collect(now, force)] + self.agy.collect(now, force)
+        grok = self.grok.collect(now, force)
+        if grok is not None:
+            providers.append(grok)
+        return providers
