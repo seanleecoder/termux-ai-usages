@@ -5,9 +5,25 @@ import tempfile
 
 
 def state_dir():
-    path = os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages')
+    # Absolute, so a daemon started with the state directory as its cwd resolves the same path.
+    path = os.path.abspath(os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages'))
     os.makedirs(path, mode=0o700, exist_ok=True)
     return path
+
+
+def child_env(*, state=None, codex_home=None):
+    """Keep path overrides anchored to the caller when a child changes directory."""
+    env = dict(os.environ)
+    cwd = os.getcwd()
+    if env.get('PATH'):
+        env['PATH'] = os.pathsep.join(os.path.join(cwd, entry) if entry else cwd
+                                      for entry in env['PATH'].split(os.pathsep))
+    home = codex_home or env.get('CODEX_HOME')
+    if home:
+        env['CODEX_HOME'] = os.path.join(cwd, home)
+    if state is not None:
+        env['AI_USAGES_STATE'] = os.path.join(cwd, state)
+    return env
 
 
 def write_json(path, data, *, mode=None):

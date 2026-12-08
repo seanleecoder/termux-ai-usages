@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -19,7 +19,8 @@ def read(path):
         return handle.read()
 
 
-STATUSLINE = os.path.expanduser('~/src/personal/agent-config/toolkit/statusline/claude-statusline.py')
+# Optional: a Claude Code statusline script whose format agy_statusline.py should match.
+STATUSLINE = os.environ.get('AI_USAGES_CLAUDE_STATUSLINE', '')
 
 
 def agy_payload(**quota):
@@ -36,10 +37,24 @@ class AgyStatuslineTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_script(self, data):
+    def run_script(self, data, cwd=None):
         stdin = data if isinstance(data, str) else json.dumps(data)
         return subprocess.run([sys.executable, '-I', '-B', agy_statusline.__file__], input=stdin,
-                              capture_output=True, text=True, env=dict(os.environ), timeout=30)
+                              capture_output=True, text=True, env=dict(os.environ), cwd=cwd, timeout=30)
+
+    def test_relative_hook_state_skips_saving_and_still_renders(self):
+        workspace = os.path.join(self.tmp.name, 'workspace')
+        os.mkdir(workspace)
+        payload = agy_payload(**{'gemini-weekly': {'remaining_fraction': 0.5}})
+        default = os.path.join(self.tmp.name, '.local', 'state', 'ai-usages', 'agy-statusline.json')
+        for override in ('state', ''):
+            with self.subTest(override=override), mock.patch.dict(
+                    os.environ, {'HOME': self.tmp.name, 'AI_USAGES_STATE': override}):
+                result = self.run_script(payload, cwd=workspace)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn('7d \033[33m50%\033[0m', result.stdout)
+                self.assertFalse(os.path.exists(os.path.join(workspace, 'state')))
+                self.assertEqual(os.path.exists(default), override == '')
 
     def test_same_format_as_claude(self):
         agy = agy_payload(**{'gemini-weekly': {'remaining_fraction': 0.39, 'reset_in_seconds': 3 * 86400 + 5},
@@ -51,7 +66,7 @@ class AgyStatuslineTest(unittest.TestCase):
         out = self.run_script(agy).stdout
         self.assertEqual(out, 'ai-usages · 5h 34% · 7d 61% ↻3d · ctx 42%\n'.replace('ai-usages', '\033[36mai-usages\033[0m')
                          .replace('61%', '\033[33m61%\033[0m'))
-        if os.path.exists(STATUSLINE):
+        if os.path.isfile(STATUSLINE):
             direct = subprocess.run([sys.executable, '-I', STATUSLINE], input=json.dumps(claude),
                                     capture_output=True, text=True, timeout=30).stdout
             # Claude's countdown comes from resets_at; strip it and compare the rest.
@@ -125,6 +140,58 @@ class InstallStatuslinesTest(unittest.TestCase):
         self.quiet(cli.cmd_uninstall_statuslines)
         self.assertEqual(read_json(self.agy), agy_original)
         self.assertIn('status_line = ["five-hour-limit", "weekly-limit", "project-name"]\n', read(self.codex))
+        record = os.path.join(os.environ['AI_USAGES_STATE'], 'statuslines.json')
+        self.assertFalse(os.path.exists(record))
+        manual, _ = cli.codex_edit(CODEX_TOML, cli.CODEX_ITEMS)
+        with open(self.codex, 'w') as handle:
+            handle.write(manual)
+        self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertEqual(read(self.codex), manual)
+
+    def test_invalid_restore_state_stops_install_before_editing_settings(self):
+        state = os.environ['AI_USAGES_STATE']
+        os.makedirs(state)
+        record = os.path.join(state, 'statuslines.json')
+        with open(self.agy, 'w') as handle:
+            handle.write('{"model": "x"}')
+        with open(self.codex, 'w') as handle:
+            handle.write(CODEX_TOML)
+        for invalid in ('[1]', 'null', '{"unfinished": '):
+            with self.subTest(invalid=invalid):
+                with open(record, 'w') as handle:
+                    handle.write(invalid)
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(cli.cmd_install_statuslines(None), 1)
+                self.assertIn(record, err.getvalue())
+                self.assertEqual(read(record), invalid)
+                self.assertEqual(read(self.agy), '{"model": "x"}')
+                self.assertEqual(read(self.codex), CODEX_TOML)
+                self.assertFalse(os.path.exists(self.agy + cli.BACKUP_SUFFIX))
+                self.assertFalse(os.path.exists(self.codex + cli.BACKUP_SUFFIX))
+
+    def test_moved_checkout_agy_command_is_updated_and_restorable(self):
+        original = {'model': 'x'}
+        with open(self.agy, 'w') as handle:
+            json.dump(original, handle)
+        old = os.path.join(self.tmp.name, 'old checkout', 'agy_statusline.py')
+        with mock.patch.object(cli, 'AGY_STATUSLINE', old):
+            self.quiet(cli.cmd_install_statuslines)
+        self.assertIn('old checkout', read_json(self.agy)['statusLine']['command'])
+        record = os.path.join(os.environ['AI_USAGES_STATE'], 'statuslines.json')
+        legacy = {'agy': {'original_statusLine': None}}
+        with open(record, 'w') as handle:
+            json.dump(legacy, handle)
+        before = read(self.agy)
+        self.assertIn('left alone', self.quiet(cli.cmd_install_statuslines))
+        self.assertEqual(read(self.agy), before)
+        self.assertEqual(read_json(record), legacy)
+        with mock.patch.object(cli, 'AGY_STATUSLINE', old):
+            self.assertIn('already installed', self.quiet(cli.cmd_install_statuslines))
+            self.assertEqual(read_json(record)['agy']['installed_command'], cli.agy_command())
+        self.assertIn('updated to this checkout', self.quiet(cli.cmd_install_statuslines))
+        self.assertEqual(read_json(self.agy)['statusLine']['command'], cli.agy_command())
+        self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertEqual(read_json(self.agy), original)
 
     def test_leaves_other_agy_command_alone(self):
         with open(self.agy, 'w') as handle:
@@ -136,6 +203,46 @@ class InstallStatuslinesTest(unittest.TestCase):
         self.assertIn('skipped', out)
         self.assertEqual(read_json(self.agy)['statusLine']['command'], 'mine.sh')
         self.assertEqual(read(self.codex), 'model = "m"\n')
+
+    def test_custom_agy_command_and_record_ownership(self):
+        record = os.path.join(os.environ['AI_USAGES_STATE'], 'statuslines.json')
+        old = os.path.join(self.tmp.name, 'old', 'agy_statusline.py')
+        mine = {'type': 'command', 'command': f'python3 -I {self.tmp.name}/mine/agy_statusline.py'}
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                with open(self.agy, 'w') as handle:
+                    json.dump({'model': 'x'}, handle)
+                with mock.patch.object(cli, 'AGY_STATUSLINE', old):
+                    self.quiet(cli.cmd_install_statuslines)
+                if legacy:  # written by an earlier version, without installed_command
+                    saved = read_json(record)
+                    del saved['agy']['installed_command']
+                    with open(record, 'w') as handle:
+                        json.dump(saved, handle)
+                with open(self.agy, 'w') as handle:
+                    json.dump({'statusLine': mine}, handle)
+                self.assertIn('left alone', self.quiet(cli.cmd_install_statuslines))
+                self.assertIn('left alone', self.quiet(cli.cmd_uninstall_statuslines))
+                self.assertEqual(read_json(self.agy), {'statusLine': mine})
+        # A legacy record still uninstalls this checkout's command, and the record goes with it.
+        with open(self.agy, 'w') as handle:
+            json.dump({'statusLine': {'type': 'command', 'command': cli.agy_command()}}, handle)
+        with open(record, 'w') as handle:
+            json.dump({'agy': {'original_statusLine': None}}, handle)
+        self.assertIn('restored', self.quiet(cli.cmd_uninstall_statuslines))
+        self.assertEqual(read_json(self.agy), {})
+        self.assertFalse(os.path.exists(record))
+        # After an install and uninstall, a later custom command, even at the old path, is left alone.
+        with mock.patch.object(cli, 'AGY_STATUSLINE', old):
+            self.quiet(cli.cmd_install_statuslines)
+            self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertNotIn('agy', read_json(record) or {})
+        with mock.patch.object(cli, 'AGY_STATUSLINE', old):
+            at_old = {'type': 'command', 'command': cli.agy_command()}
+        with open(self.agy, 'w') as handle:
+            json.dump({'statusLine': at_old}, handle)
+        self.assertIn('left alone', self.quiet(cli.cmd_install_statuslines))
+        self.assertEqual(read_json(self.agy), {'statusLine': at_old})
 
     def test_symlinked_configs_stay_links(self):
         dotfiles = os.path.join(self.tmp.name, 'dotfiles')

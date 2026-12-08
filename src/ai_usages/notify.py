@@ -76,8 +76,14 @@ def line(provider, now):
     return text
 
 
+NONE_FOUND = ('ai-usages', 'No supported CLI found: install claude, codex, agy or grok '
+              '(looked on PATH and in ~/.local/bin)')
+
+
 def render(providers, now=None):
     """Return a title with each tool's usage and content with one line per tool."""
+    if not providers:
+        return NONE_FOUND
     now = time.time() if now is None else now
     title = ' · '.join(headline(p, now) for p in providers)
     return title, '\n'.join(line(p, now) for p in providers)

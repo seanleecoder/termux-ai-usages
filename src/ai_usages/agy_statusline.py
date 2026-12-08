@@ -4,16 +4,16 @@
 
 Directory, Gemini plan usage as percent USED, then context used. A reset
 countdown shows only once its window reaches WARN; before any quota is known
-the usage reads `usage ?`, never 0%. Rules and colours match
-agent-config/toolkit/statusline/claude-statusline.py.
+the usage reads `usage ?`, never 0%. Colours: yellow from WARN, red from ALERT.
 
 Wired as `statusLine` in ~/.gemini/antigravity-cli/settings.json by
 `ai-usages install-statuslines`, run as `python3 -I <this file>`. agy pipes a
 JSON object on stdin whose `quota` maps bucket ids (e.g. "gemini-weekly") to
 {remaining_fraction | remaining_amount, reset_time, reset_in_seconds, disabled}.
-Only Gemini buckets are shown. The bucket numbers (no other field) are also
-saved to <state>/agy-statusline.json. A status line must never break the
-session: bad input prints a short marker and exits 0.
+Only Gemini buckets are shown. Every bucket's numeric fields, `disabled` flag
+and `reset_time` (and nothing else) are also saved to <state>/agy-statusline.json.
+A status line must never break the session: bad input prints a short marker and
+exits 0.
 
 Standalone on purpose: `python3 -I` leaves this directory off sys.path.
 """
@@ -137,6 +137,8 @@ def save(data, now):
     if not record:
         return
     directory = os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages')
+    if not os.path.isabs(directory):  # a session's cwd may differ from the notifier's
+        return
     os.makedirs(directory, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.tmp-agy-', dir=directory)
     try:
