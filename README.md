@@ -87,7 +87,7 @@ chmod +x ~/.termux/boot/ai-usages
 | Claude Code | `claude -p /usage --no-session-persistence` every 3 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by `claude_tee.py` from the statusLine input | always |
 | Codex | `account/rateLimits/read` via `codex app-server` every 3 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
 | Antigravity | Gemini quota from the agy status line while a session runs, otherwise `agy -p /usage` every 3 minutes (no conversation is saved) | always |
-| Grok Build | `grok usage --json` every 3 minutes: `?` with a note until a signed-in poll succeeds (signed out, failing or polling disabled), then the last reading. The reported plan period is shown in short form, such as `1mo` or `7d`. | on a successful poll |
+| Grok Build | `grok usage --json` every 3 minutes: `?` with a note until a signed-in poll succeeds (signed out, failing or polling disabled), then the last reading. A failed poll's note names the cause where grok's error is recognized: `timed out`, `needs sign-in`, `rate-limited`, `network error`, `not available for this plan` or `grok-termux wrapper failed`; otherwise `failed (exit N)`. The reported plan period is shown in short form, such as `1mo` or `7d`. | on a successful poll |
 
 A tool whose CLI is missing still shows what it saved earlier (Claude's
 statusLine record, Codex's session logs, agy's status line), without live
@@ -105,7 +105,9 @@ existing sign-ins and make their own network requests, as they do when you use
 them.
 
 - **Reads:** the stdout of `claude -p /usage`, `codex app-server`,
-  `agy -p /usage` and `grok usage --json`; the JSON that Claude Code and agy
+  `agy -p /usage` and `grok usage --json`, and the stderr of a failed
+  `grok usage` (up to 16 KiB, matched against known errors to pick a fixed
+  note; none of its text is shown or kept); the JSON that Claude Code and agy
   pass to their status line; and Codex's session logs
   (`~/.codex/sessions/` and `~/.codex/archived_sessions/`). Those logs contain
   your prompts: they are scanned locally for `rate_limits` lines only, and
@@ -208,6 +210,9 @@ saving usage data.
   allowed to post notifications.
 - A tool is missing: run `command -v claude codex agy grok` in the shell that
   starts ai-usages (for boot, that is the PATH in the boot script).
+- `grok usage timed out` or `network error`: run `grok usage --json` yourself
+  to see grok's message. With grok-termux, its `~/.grok/termux/proxy.log`
+  shows which addresses could not be reached.
 
 ## Tests
 

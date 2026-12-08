@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A failed Grok Build poll now says why when grok's error is recognized
+  (timed out, sign-in needed, rate-limited, network error, plan not supported,
+  grok-termux wrapper failure) instead of only `grok usage failed (exit 1)`.
+  The note is chosen from a fixed list; grok's own text is still never shown.
+
 ## 0.1.0
 
 First public release.
