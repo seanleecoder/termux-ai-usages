@@ -11,6 +11,21 @@ def state_dir():
     return path
 
 
+def child_env(*, state=None, codex_home=None):
+    """Keep path overrides anchored to the caller when a child changes directory."""
+    env = dict(os.environ)
+    cwd = os.getcwd()
+    if env.get('PATH'):
+        env['PATH'] = os.pathsep.join(os.path.join(cwd, entry) if entry else cwd
+                                      for entry in env['PATH'].split(os.pathsep))
+    home = codex_home or env.get('CODEX_HOME')
+    if home:
+        env['CODEX_HOME'] = os.path.join(cwd, home)
+    if state is not None:
+        env['AI_USAGES_STATE'] = os.path.join(cwd, state)
+    return env
+
+
 def write_json(path, data, *, mode=None):
     """Write JSON atomically with mode 0600 unless a mode is supplied."""
     directory = os.path.dirname(path) or '.'

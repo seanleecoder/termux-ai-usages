@@ -26,7 +26,7 @@ from . import __version__
 from .agy_statusline import window_of
 from .claude_tee import SAME_WINDOW, merge_window, reading
 from .notify import usage_text
-from .state import read_json
+from .state import child_env, read_json
 
 
 def known(value):
@@ -190,7 +190,8 @@ class Claude:
         return [path, '-p', '/usage', '--no-session-persistence'] if path else None
 
     def run(self, command, now):
-        env = {key: value for key, value in os.environ.items() if key != 'BUN_OPTIONS'}
+        env = child_env(state=self.state)
+        env.pop('BUN_OPTIONS', None)
         env['TZ'] = 'UTC'
         try:
             # errors='replace': undecodable output becomes a "gave no usage" note, not an exception.
@@ -358,7 +359,7 @@ def rpc_reply(line):
     return reply.get('result'), None
 
 
-def codex_rate_limits(command=None, timeout=30, cwd=None):
+def codex_rate_limits(command=None, timeout=30, cwd=None, *, home=None):
     """(result, error): one `account/rateLimits/read` over the app server's stdio JSON-RPC.
 
     Reads the account's current limits without starting a thread or a model turn.
@@ -367,7 +368,8 @@ def codex_rate_limits(command=None, timeout=30, cwd=None):
     command = list(command) if command else [tool('codex') or 'codex', 'app-server']
     try:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, start_new_session=True, cwd=cwd)
+                                   stderr=subprocess.DEVNULL, start_new_session=True, cwd=cwd,
+                                   env=child_env(state=cwd, codex_home=home))
     except OSError as error:
         return None, f'codex app-server failed: {type(error).__name__}'
     try:
@@ -441,10 +443,11 @@ class Codex:
     RECENT_DAYS = 8
 
     def __init__(self, home=None, live_every=180, live=None, state=None):
-        self.home = home or os.environ.get('CODEX_HOME') or os.path.expanduser('~/.codex')
+        self.home = os.path.join(os.getcwd(), home or os.environ.get('CODEX_HOME')
+                                 or os.path.expanduser('~/.codex'))
         self.live_every = live_every
         self.needs_cli = live is None
-        self.live = live or (lambda: codex_rate_limits(cwd=state))
+        self.live = live or (lambda: codex_rate_limits(cwd=state, home=self.home))
         self.live_checked_at = None
         self.live_error = None
         self.files = {}   # path -> (inode, offset of the first unread complete line)
@@ -633,7 +636,8 @@ class Antigravity:
         return [path, '-p', '/usage'] if path else None
 
     def run(self, command):
-        env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE='true')
+        env = child_env(state=self.state)
+        env['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
         try:
             # The state directory as cwd keeps agy out of the caller's project; errors='replace'
             # turns undecodable output into a "gave no usage" note instead of an exception.
@@ -727,7 +731,7 @@ class Grok:
         try:
             with tempfile.TemporaryFile(dir=self.state) as output:
                 result = subprocess.run(command, cwd=self.state, stdin=subprocess.DEVNULL, stdout=output,
-                                        stderr=subprocess.DEVNULL, timeout=self.timeout)
+                                        stderr=subprocess.DEVNULL, timeout=self.timeout, env=child_env(state=self.state))
                 if result.returncode != 0:
                     return None, f'grok usage failed (exit {result.returncode})'
                 output.seek(0)

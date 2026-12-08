@@ -27,7 +27,7 @@ from contextlib import contextmanager, suppress
 
 from . import __version__, notify
 from .collectors import CODEX_EXIT_TIMEOUT, Collector
-from .state import read_json, state_dir, write_json
+from .state import child_env, read_json, state_dir, write_json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEE = os.path.join(HERE, 'claude_tee.py')
@@ -89,19 +89,76 @@ DEFAULT_POLL_INTERVAL = 180
 NO_NOTIFICATION = 'termux-notification not found: pkg install termux-api (and the Termux:API app)'
 
 
+RUN_LOCK_FD = '_AI_USAGES_RUN_LOCK_FD'
+LOG_LIMIT = 1024 * 1024
+
+
+def open_run_lock(path, inherited):
+    if inherited is None:
+        return open(path, 'a')
+    fd = int(inherited)
+    if fd < 3 or not os.path.samestat(os.fstat(fd), os.stat(path)):
+        raise ValueError('inherited descriptor does not refer to run.lock')
+    os.set_inheritable(fd, False)
+    return os.fdopen(fd, 'a')
+
+
 def cmd_run(args):
+    inherited = os.environ.pop(RUN_LOCK_FD, None)
     state = state_dir()
-    with open(os.path.join(state, 'run.lock'), 'a') as lock:
+    try:
+        lock = open_run_lock(os.path.join(state, 'run.lock'), inherited)
+    except (OSError, ValueError, OverflowError) as error:
+        print(f'cannot open run.lock: {error}', file=sys.stderr)
+        return 1
+    with lock:
         if not acquire_run_lock(state, lock):
             print('ai-usages is already running or busy starting or stopping', file=sys.stderr)
             return 1
         if not notify.available():
             print(NO_NOTIFICATION, file=sys.stderr)
             return 1
-        return run_locked(args, state)
+        return run_locked(args, state, daemon=inherited is not None)
 
 
-def run_locked(args, state):
+def rotate_daemon_log(state):
+    """Move the active daemon log aside and rebind its redirected streams."""
+    path = os.path.join(state, 'run.log')
+    archive = path + '.1'
+    try:
+        stderr_fd = sys.stderr.fileno()
+        old = os.fstat(stderr_fd)
+        if old.st_size <= LOG_LIMIT or not os.path.samestat(old, os.stat(path)):
+            return
+        sys.stderr.flush()
+        stdout_fd = None
+        with suppress(OSError, ValueError):
+            fd = sys.stdout.fileno()
+            if os.path.samestat(old, os.fstat(fd)):
+                sys.stdout.flush()
+                stdout_fd = fd
+
+        with tempfile.NamedTemporaryFile(mode='a', dir=state, prefix='.tmp-log-', delete=False) as log:
+            try:
+                os.fchmod(log.fileno(), old.st_mode & 0o777)
+                os.replace(path, archive)
+                try:
+                    os.replace(log.name, path)
+                except OSError:
+                    with suppress(OSError):
+                        os.replace(archive, path)
+                    raise
+                os.dup2(log.fileno(), stderr_fd)
+                if stdout_fd is not None:
+                    os.dup2(log.fileno(), stdout_fd)
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(log.name)
+    except (OSError, ValueError):
+        pass  # a failed rotation must not interrupt the notifier
+
+
+def run_locked(args, state, *, daemon=False):
     stopping = False
 
     def stop(signum, frame):
@@ -131,6 +188,8 @@ def run_locked(args, state):
                 except Exception:
                     error = traceback.format_exc()
                     if error != last_error:  # the same failure every tick would fill run.log: print it once
+                        if daemon:
+                            rotate_daemon_log(state)
                         print(error, end='', file=sys.stderr, flush=True)
                     last_error = error
                 force = False
@@ -261,18 +320,6 @@ def stop_owner(state, owner, signaler):
             os.close(fd)
 
 
-LOG_LIMIT = 1024 * 1024
-
-
-def daemon_env(state):
-    """The daemon's environment: its cwd is the state directory, so nothing in it may be relative."""
-    env = dict(os.environ, AI_USAGES_STATE=state)
-    if env.get('PATH'):
-        env['PATH'] = os.pathsep.join(entry if os.path.isabs(entry) else os.path.abspath(entry or '.')
-                                      for entry in env['PATH'].split(os.pathsep))
-    return env
-
-
 def ignored_options(args):
     return [option for option, value in (('--interval', args.interval), ('--poll-interval', args.poll_interval))
             if value is not None]
@@ -280,8 +327,7 @@ def ignored_options(args):
 
 def cmd_start(args):
     state = state_dir()
-    # Held from the check until the daemon is spawned, so a second start can never rotate
-    # the log a starting daemon has open. The daemon takes the lock over (acquire_run_lock retries).
+    # The child inherits this locked file description before the parent closes it.
     with open(os.path.join(state, 'run.lock'), 'a') as lock:
         deadline = time.monotonic() + 1
         while True:
@@ -311,10 +357,17 @@ def cmd_start(args):
         poll_interval = DEFAULT_POLL_INTERVAL if args.poll_interval is None else args.poll_interval
         command = [sys.executable, '-I', '-B', ENTRY, 'run',
                    '--interval', str(interval), '--poll-interval', str(poll_interval)]
-        with open(path, 'a') as log:
-            # The state directory as cwd: the daemon never holds the caller's directory open.
-            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                             start_new_session=True, cwd=state, env=daemon_env(state))
+        fd = lock.fileno()
+        env = child_env(state=state)
+        env[RUN_LOCK_FD] = str(fd)
+        try:
+            with open(path, 'a') as log:
+                # The state directory as cwd: the daemon never holds the caller's directory open.
+                subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 start_new_session=True, cwd=state, env=env, pass_fds=(fd,))
+        except OSError as error:
+            print(f'cannot start ai-usages: {error}', file=sys.stderr)
+            return 1
     print(f'started; log: {path}')
     return 0
 
@@ -386,73 +439,221 @@ def arguments(command):
         return []
 
 
+BACKUP_SUFFIX = '.bak-ai-usages'
+REPOINT_BACKUP_SUFFIX = BACKUP_SUFFIX + '.repoint'
+
+
+def backup_settings(path, suffix=BACKUP_SUFFIX):
+    """Replace the backup only after the new copy is complete."""
+    backup = path + suffix
+    fd, tmp = tempfile.mkstemp(prefix='.tmp-backup-', dir=os.path.dirname(path) or '.')
+    os.close(fd)
+    try:
+        shutil.copy2(path, tmp)
+        os.replace(tmp, backup)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp)
+    return backup
+
+
+def read_restore_records(path):
+    try:
+        with open(path, encoding='utf-8') as handle:
+            record = json.load(handle)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise
+        return {}
+    except ValueError:
+        raise ValueError(f'cannot read {path} as a JSON object') from None
+    if not isinstance(record, dict):
+        raise ValueError(f'cannot read {path} as a JSON object')
+    return record
+
+
+@contextmanager
+def claude_records():
+    """Serialize settings and ownership updates across Claude profiles."""
+    state = state_dir()
+    path = os.path.join(state, 'claude-hook.json')
+    with open(os.path.join(state, 'claude-hook.lock'), 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        records = read_restore_records(path)
+        if 'original_statusLine' in records:
+            records = {'legacy': records}
+        profiles = records.setdefault('profiles', {})
+        if not isinstance(profiles, dict):
+            raise ValueError(f'invalid Claude profiles in {path}')
+        yield path, records
+
+
+def write_claude_records(path, records):
+    if records['profiles'] or len(records) > 1:
+        write_json(path, records)
+    else:
+        with suppress(FileNotFoundError):
+            os.unlink(path)
+
+
+def status_command(status_line):
+    return status_line.get('command') if isinstance(status_line, dict) else None
+
+
+def legacy_claude_backup(path, original):
+    """Return whether the backup confirms ownership, or None if inconclusive."""
+    backup = read_json(path + BACKUP_SUFFIX)
+    if not isinstance(backup, dict):
+        return None
+    saved = backup.get('statusLine')
+    if saved == original:
+        return True
+    command = status_command(saved)
+    if isinstance(command, str) and 'claude_tee.py' in command:
+        return None  # earlier repoints could replace the original backup with a wrapped one
+    return False
+
+
+def claude_profile(records, path, key, command, *, adopt=False):
+    """Find this profile's entry, binding a verified legacy record in memory."""
+    profiles = records['profiles']
+    if key in profiles:
+        if adopt:
+            raise ValueError(f'{path} already has a Claude hook restore record')
+        entry = profiles[key]
+        if not isinstance(entry, dict) or 'original_statusLine' not in entry:
+            raise ValueError(f'invalid Claude hook restore record for {path}')
+        return entry, False
+
+    legacy = records.get('legacy')
+    if isinstance(legacy, dict) and 'original_statusLine' in legacy:
+        original = legacy['original_statusLine']
+        expected = legacy['installed_command'] if 'installed_command' in legacy else wrapped_command(original)
+        if isinstance(expected, str) and command == expected:
+            proof = legacy_claude_backup(path, original)
+            if proof is False:
+                raise ValueError(f'{path}{BACKUP_SUFFIX} conflicts with the legacy Claude hook record')
+            if proof is None and not adopt:
+                raise ValueError('legacy Claude hook owner is unverified. If this is the original profile, '
+                                 'run install-claude-hook --adopt-legacy')
+            entry = {'original_statusLine': original, 'installed_command': command}
+            profiles[key] = entry
+            del records['legacy']
+            return entry, True
+    if adopt:
+        raise ValueError(f'no legacy Claude hook record matches the exact command in {path}')
+    return None, False
+
+
+def owned_claude_command(entry, command):
+    return entry is not None and isinstance(command, str) and (
+        command == entry.get('installed_command') or command == entry.get('pending_command')
+    )
+
+
 def cmd_install_hook(args):
+    try:
+        with claude_records() as (record_path, records):
+            return install_claude_hook(record_path, records, adopt=getattr(args, 'adopt_legacy', False))
+    except (OSError, ValueError) as error:
+        print(f'Claude hook: {error}', file=sys.stderr)
+        return 1
+
+
+def install_claude_hook(record_path, records, *, adopt):
     path = claude_settings()
+    key = os.path.realpath(path)
     fresh = not os.path.lexists(path)
     settings = {} if fresh else read_json(path)
     if not isinstance(settings, dict):
-        print(f'cannot read {path} as a JSON object', file=sys.stderr)
-        return 1
+        raise ValueError(f'cannot read {path} as a JSON object')
     current = settings.get('statusLine')
-    record_path = os.path.join(state_dir(), 'claude-hook.json')
-    command = current.get('command') if isinstance(current, dict) else None
-    if isinstance(command, str) and 'claude_tee.py' in command:
-        record = read_json(record_path)
-        if not isinstance(record, dict) or 'original_statusLine' not in record:
-            record = None
-        if TEE in arguments(command):
-            if record is not None and 'installed_command' not in record \
-                    and command == wrapped_command(record['original_statusLine']):
-                write_json(record_path, dict(record, installed_command=command))  # from an earlier version
+    command = status_command(current)
+    entry, bound = claude_profile(records, path, key, command, adopt=adopt)
+    profiles = records['profiles']
+    if adopt:
+        write_claude_records(record_path, records)
+        print(f'adopted legacy Claude hook record for {path}')
+        return 0
+
+    if owned_claude_command(entry, command):
+        original = entry['original_statusLine']
+        new_command = wrapped_command(original)
+        if command == new_command:
+            if bound or 'pending_command' in entry:
+                profiles[key] = {'original_statusLine': original, 'installed_command': command}
+                write_claude_records(record_path, records)
             print('already installed')
             return 0
-        # Re-point only the exact command this installer wrote (from a moved or deleted checkout):
-        # a custom or edited claude_tee.py command is the user's.
-        if record is None or not isinstance(record.get('installed_command'), str) \
-                or command != record['installed_command']:
-            print('statusLine runs a claude_tee.py command this installer did not write; left unchanged',
-                  file=sys.stderr)
-            return 1
-        new_command = wrapped_command(record['original_statusLine'])
-        shutil.copy2(path, path + '.bak-ai-usages')
+        backup = backup_settings(path, REPOINT_BACKUP_SUFFIX)
+        # Keep both exact commands until settings and ownership metadata agree.
+        # Either write can fail, and the next invocation checks the actual command.
+        profiles[key] = {'original_statusLine': original, 'installed_command': command,
+                         'pending_command': new_command}
+        write_claude_records(record_path, records)
         settings['statusLine'] = dict(current, command=new_command)
         write_settings(path, settings)
-        write_json(record_path, dict(record, installed_command=new_command))
-        print(f'updated to this checkout: {new_command}\nbackup: {path}.bak-ai-usages')
+        profiles[key] = {'original_statusLine': original, 'installed_command': new_command}
+        write_claude_records(record_path, records)
+        print(f'updated to this checkout: {new_command}\nbackup: {backup}')
         return 0
-    new = dict(current) if isinstance(current, dict) else {'type': 'command'}
-    new['command'] = wrapped_command(current)
-    write_json(record_path, {'original_statusLine': current, 'installed_command': new['command']})
+
+    if isinstance(command, str) and 'claude_tee.py' in command:
+        if TEE in arguments(command):
+            print('already installed')
+            return 0
+        raise ValueError('statusLine runs a claude_tee.py command this installer did not write; left unchanged')
+
     if fresh:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        backup = None
     else:
-        shutil.copy2(path, path + '.bak-ai-usages')
+        backup = backup_settings(path)
+    new = dict(current) if isinstance(current, dict) else {'type': 'command'}
+    new['command'] = wrapped_command(current)
+    profiles[key] = {'original_statusLine': current, 'installed_command': new['command']}
+    write_claude_records(record_path, records)
     settings['statusLine'] = new
-    write_settings(path, settings)
-    print(f'installed: {new["command"]}' + ('' if fresh else f'\nbackup: {path}.bak-ai-usages'))
+    try:
+        write_settings(path, settings)
+    except OSError:
+        if entry is None:
+            del profiles[key]
+        else:
+            profiles[key] = entry
+        with suppress(OSError):
+            write_claude_records(record_path, records)
+        raise
+    print(f'installed: {new["command"]}' + (f'\nbackup: {backup}' if backup else ''))
     return 0
 
 
 def cmd_uninstall_hook(args):
-    path = claude_settings()
-    settings = read_json(path)
-    record_path = os.path.join(state_dir(), 'claude-hook.json')
-    record = read_json(record_path)
-    if not isinstance(settings, dict) or not isinstance(record, dict):
-        print('nothing to restore', file=sys.stderr)
+    try:
+        with claude_records() as (record_path, records):
+            path = claude_settings()
+            settings = read_json(path)
+            if not isinstance(settings, dict):
+                raise ValueError('nothing to restore')
+            key = os.path.realpath(path)
+            command = status_command(settings.get('statusLine'))
+            entry, _ = claude_profile(records, path, key, command)
+            if entry is None:
+                raise ValueError('nothing to restore')
+            if not owned_claude_command(entry, command):
+                print('statusLine no longer uses the hook; leaving it unchanged')
+                return 0
+            original = entry['original_statusLine']
+            if original is None:
+                settings.pop('statusLine', None)
+            else:
+                settings['statusLine'] = original
+            write_settings(path, settings)
+            del records['profiles'][key]
+            write_claude_records(record_path, records)
+    except (OSError, ValueError) as error:
+        print(f'Claude hook: {error}', file=sys.stderr)
         return 1
-    current = settings.get('statusLine')
-    if not (isinstance(current, dict) and 'claude_tee.py' in str(current.get('command', ''))):
-        print('statusLine no longer uses the hook; leaving it unchanged')
-        return 0
-    original = record.get('original_statusLine')
-    if original is None:
-        settings.pop('statusLine', None)
-    else:
-        settings['statusLine'] = original
-    write_settings(path, settings)
-    with suppress(FileNotFoundError):
-        os.unlink(record_path)  # a stale record must not mark a later command as this installer's
     print('restored original statusLine')
     return 0
 
@@ -499,19 +700,19 @@ def install_agy(record):
     if saved is not None and isinstance(saved.get('installed_command'), str) and command == saved['installed_command']:
         settings['statusLine'] = dict(current, command=agy_command())
         try:
-            shutil.copy2(path, path + '.bak-ai-usages')
+            backup_settings(path, REPOINT_BACKUP_SUFFIX)
             write_settings(path, settings)
         except OSError as error:
             return f'agy: {error}; skipped'
         record['agy'] = dict(saved, installed_command=agy_command())
-        return 'agy: status line updated to this checkout (backup .bak-ai-usages)'
+        return f'agy: status line updated to this checkout (backup {REPOINT_BACKUP_SUFFIX})'
     if isinstance(command, str) and command.strip():
         return f'agy: has its own statusLine command ({command}); left alone'
     new = dict(current) if isinstance(current, dict) else {}
     new.update({'type': 'command', 'command': agy_command(), 'enabled': True})
     settings['statusLine'] = new
     try:
-        shutil.copy2(path, path + '.bak-ai-usages')
+        backup_settings(path)
         write_settings(path, settings)
     except OSError as error:
         return f'agy: {error}; skipped'
@@ -595,28 +796,37 @@ def install_codex(record):
 
 def uninstall_codex(record):
     path = codex_config()
-    if 'codex' not in record:
+    saved = record.get('codex')
+    if not isinstance(saved, dict) or 'original_status_line' not in saved:
         return 'codex: nothing to restore'
     try:
         with open(path, encoding='utf-8') as handle:
             text = handle.read()
-        if tomllib.loads(text).get('tui', {}).get('status_line') != CODEX_ITEMS:
+        tui = tomllib.loads(text).get('tui')
+        if not isinstance(tui, dict) or tui.get('status_line') != CODEX_ITEMS:
             return 'codex: status_line changed since install; left alone'
-        new, _ = codex_edit(text, record['codex']['original_status_line'])
+        new, _ = codex_edit(text, saved['original_status_line'])
     except (OSError, ValueError) as error:
         return f'codex: {error}; left alone'
     write_text(path, new)
+    del record['codex']
     return 'codex: original status_line restored'
 
 
 def cmd_install_statuslines(args):
     path = os.path.join(state_dir(), 'statuslines.json')
-    record = read_json(path) or {}
+    try:
+        record = read_restore_records(path)
+    except (OSError, ValueError) as error:
+        print(f'status lines: {error}', file=sys.stderr)
+        return 1
     for step in (install_agy, install_codex):
+        before = dict(record)
         try:
             print(step(record))
         finally:
-            write_json(path, record)  # after each step, so a later failure keeps this one's restore record
+            if record != before:
+                write_json(path, record)  # a later failure must keep this step's restore record
     return 0
 
 
@@ -665,7 +875,10 @@ def main(argv=None):
                                '0 turns live reads off)')
         loop.set_defaults(func=func)
     sub.add_parser('stop').set_defaults(func=cmd_stop)
-    sub.add_parser('install-claude-hook').set_defaults(func=cmd_install_hook)
+    install_hook = sub.add_parser('install-claude-hook')
+    install_hook.add_argument('--adopt-legacy', action='store_true',
+                              help='bind a verified legacy restore record to these Claude settings')
+    install_hook.set_defaults(func=cmd_install_hook)
     sub.add_parser('uninstall-claude-hook').set_defaults(func=cmd_uninstall_hook)
     sub.add_parser('install-statuslines').set_defaults(func=cmd_install_statuslines)
     sub.add_parser('uninstall-statuslines').set_defaults(func=cmd_uninstall_statuslines)

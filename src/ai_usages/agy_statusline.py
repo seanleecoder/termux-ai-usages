@@ -137,6 +137,8 @@ def save(data, now):
     if not record:
         return
     directory = os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages')
+    if not os.path.isabs(directory):  # a session's cwd may differ from the notifier's
+        return
     os.makedirs(directory, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.tmp-agy-', dir=directory)
     try:

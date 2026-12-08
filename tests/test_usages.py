@@ -76,9 +76,24 @@ class ClaudeTeeTest(TempState):
                                    'seven_day': {'used_percentage': 61.5, 'resets_at': NOW + 3 * 86400}}
         return json.dumps(data)
 
-    def run_tee(self, args, stdin):
+    def run_tee(self, args, stdin, cwd=None):
         return subprocess.run([sys.executable, '-I', '-B', claude_tee.__file__] + args, input=stdin,
-                              capture_output=True, text=True, env=dict(os.environ), timeout=30)
+                              capture_output=True, text=True, env=dict(os.environ), cwd=cwd, timeout=30)
+
+    def test_relative_hook_state_skips_saving_and_still_renders(self):
+        workspace = os.path.join(self.tmp.name, 'workspace')
+        os.mkdir(workspace)
+        script = os.path.join(self.tmp.name, 'statusline.py')
+        with open(script, 'w') as handle:
+            handle.write('print("custom line")\n')
+        default = os.path.join(self.tmp.name, '.local', 'state', 'ai-usages', 'claude.json')
+        for override in ('state', ''):
+            with self.subTest(override=override), mock.patch.dict(
+                    os.environ, {'HOME': self.tmp.name, 'AI_USAGES_STATE': override}):
+                result = self.run_tee(['--script', script], self.session(), cwd=workspace)
+                self.assertEqual((result.returncode, result.stdout), (0, 'custom line\n'))
+                self.assertFalse(os.path.exists(os.path.join(workspace, 'state')))
+                self.assertEqual(os.path.exists(default), override == '')
 
     def test_saves_only_rate_limit_numbers(self):
         claude_tee.save(self.session(), NOW)
@@ -783,7 +798,53 @@ class MissingCliTest(TempState):
         with mock.patch.object(collectors, 'tool', return_value='/bin/codex'), \
                 mock.patch.object(collectors, 'codex_rate_limits', return_value=(None, 'x')) as live:
             collectors.Codex(self.codex_home, state=self.state).collect(NOW)
-        live.assert_called_once_with(cwd=self.state)
+        live.assert_called_once_with(cwd=self.state, home=self.codex_home)
+
+    def test_foreground_providers_use_the_callers_profile_and_path(self):
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(os.path.realpath(self.tmp.name))
+        for folder, percent in ((os.getcwd(), 17), (self.state, 73)):
+            for child in ('bin', 'profile', 'other'):
+                os.mkdir(os.path.join(folder, child))
+            for profile, value in (('profile', percent), ('other', percent + 3)):
+                with open(os.path.join(folder, profile, 'usage'), 'w') as handle:
+                    handle.write(str(value))
+            helper = os.path.join(folder, 'bin', 'usage-helper')
+            with open(helper, 'w') as handle:
+                handle.write(f'#!{sys.executable}\nprint({percent})\n')
+            os.chmod(helper, 0o700)
+
+        for name, program in {
+            'codex': """import json, os, sys
+with open(os.path.join(os.environ['CODEX_HOME'], 'usage')) as handle:
+    usage = int(handle.read())
+for line in sys.stdin:
+    if json.loads(line).get('id') == 1:
+        print(json.dumps({'id': 1, 'result': {'rateLimits': {
+            'primary': {'usedPercent': usage, 'windowDurationMins': 300}}}}))
+        break
+""",
+            'agy': """import os, subprocess
+assert os.environ['AI_USAGES_STATE'] == os.getcwd()
+used = int(subprocess.check_output(['usage-helper']))
+print(f'Gemini Models\tFive Hour Limit Remaining\t{100-used}%\t1970-01-01T00:00:00Z')
+""",
+        }.items():
+            path = os.path.join('bin', name)
+            with open(path, 'w') as handle:
+                handle.write(f'#!{sys.executable}\n' + program)
+            os.chmod(path, 0o700)
+
+        with mock.patch.dict(os.environ, {'PATH': 'bin' + os.pathsep + self.bin, 'CODEX_HOME': 'profile',
+                                          'AI_USAGES_STATE': 'state'}):
+            codex = collectors.Codex(state=self.state)
+            self.assertEqual(codex.home, os.path.join(os.getcwd(), 'profile'))
+            self.assertEqual(codex.collect(NOW)['windows'][0]['used'], 17)
+            explicit = collectors.Codex(home='other', state=self.state)
+            self.assertEqual(explicit.collect(NOW)['windows'][0]['used'], 20)
+            (agy,) = collectors.Antigravity(state=self.state).collect(NOW)
+            self.assertEqual(agy['windows'][0]['used'], 17)
 
 
 class RenderTest(unittest.TestCase):
@@ -919,7 +980,9 @@ class RunLoopTest(TempState):
             if isinstance(result, Exception):
                 raise result
             return result
-        _, mocks, err = self.run_loop(4, collect=collect)
+        with mock.patch.object(cli, 'rotate_daemon_log') as rotate:
+            _, mocks, err = self.run_loop(4, collect=collect)
+        rotate.assert_not_called()  # a foreground run never rotates redirected stderr
         self.assertEqual((err.count('RuntimeError: boom'), err.count('RuntimeError: other')), (1, 1))
         mocks['post'].assert_called_once()
 
@@ -1157,39 +1220,125 @@ class StartCommandTest(TempState):
         cwd = os.getcwd()
         self.addCleanup(os.chdir, cwd)
         os.chdir(home)
-        with mock.patch.dict(os.environ, {'AI_USAGES_STATE': 'state', 'PATH': 'bin' + os.pathsep}), \
+        with mock.patch.dict(os.environ, {'AI_USAGES_STATE': 'state', 'CODEX_HOME': 'profile',
+                                          'PATH': 'bin' + os.pathsep}), \
                 mock.patch.object(cli.subprocess, 'Popen') as popen, redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(['start']), 0)  # the real termux-notification lookup finds bin/
         kwargs = popen.call_args.kwargs
         self.assertEqual(kwargs['cwd'], state)
         self.assertEqual(kwargs['env']['AI_USAGES_STATE'], state)
+        self.assertEqual(kwargs['env']['CODEX_HOME'], os.path.join(home, 'profile'))
         self.assertEqual(kwargs['env']['PATH'].split(os.pathsep), [bin_dir, home])
+        self.assertEqual(kwargs['pass_fds'], (int(kwargs['env'][cli.RUN_LOCK_FD]),))
         os.chdir(state)  # where the daemon runs
         self.assertEqual(shutil.which('termux-notification', path=kwargs['env']['PATH']), stub)
 
-    def test_concurrent_start_does_not_rotate_open_log(self):
+    def test_delayed_daemon_handoff_blocks_start_and_rotates_live_log(self):
         log = os.path.join(self.state, 'run.log')
+        gate = os.path.join(self.state, 'gate')
         with open(log, 'w') as handle:
             handle.write('x' * (cli.LOG_LIMIT + 1))
-        second = []
+        entry = os.path.join(self.tmp.name, 'delayed.py')
+        with open(entry, 'w') as handle:
+            handle.write(f"""import os, sys, time
+sys.path.insert(0, {os.path.join(ROOT, 'src')!r})
+from ai_usages import __main__ as cli
+lock = int(os.environ[cli.RUN_LOCK_FD])
+until = time.monotonic() + 15
+while not os.path.exists({gate!r}):
+    if time.monotonic() > until:
+        raise RuntimeError('test never opened the startup gate')
+    time.sleep(0.01)
+cli.notify.available = lambda: True
+cli.notify.remove = lambda: None
+rotate = cli.rotate_daemon_log
+def marked_rotation(state):
+    rotate(state)
+    print('stdout after rotation', flush=True)
+def tick(*args):
+    assert not os.get_inheritable(lock)
+    assert cli.RUN_LOCK_FD not in os.environ
+    raise RuntimeError('next log entry')
+cli.rotate_daemon_log = marked_rotation
+cli.tick = tick
+sys.exit(cli.main())
+""")
+        launched = []
+        popen = subprocess.Popen
 
         def spawn(*args, **kwargs):
-            # The daemon now has run.log open; a second start must not rotate it, however large it grows.
-            self.assertTrue(cli.lock_held(self.state))
+            child = popen(*args, **kwargs)
+            launched.append(child)
+
+            def cleanup():
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
+
+            self.addCleanup(cleanup)
+            return child
+
+        with mock.patch.object(cli, 'ENTRY', entry), mock.patch.object(notify, 'available', return_value=True), \
+                mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(['start', '--poll-interval', '0']), 0)
+            self.assertTrue(cli.lock_held(self.state))  # launcher exited, child is still waiting
+            self.assertIsNone(cli.running_pid(self.state))
             with open(log, 'a') as handle:
                 handle.write('y' * (cli.LOG_LIMIT + 1))
-            with mock.patch.object(cli, 'LOCK_RETRY', 0.05):
-                second.append(cli.main(['start']))  # gives up after its 1 s retry
-
-        with mock.patch.object(notify, 'available', return_value=True), \
-                mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn) as popen, \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(cli.main(['start']), 0)
-        self.assertEqual(second, [1])
+            self.assertEqual(cli.main(['start', '--poll-interval', '180']), 1)
         self.assertIn('busy starting or stopping', err.getvalue())
-        self.assertEqual(popen.call_count, 1)
-        self.assertEqual(os.path.getsize(log), cli.LOG_LIMIT + 1)  # the refill, not rotated away
-        self.assertEqual(os.path.getsize(log + '.1'), cli.LOG_LIMIT + 1)
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(read(log + '.1'), 'x' * (cli.LOG_LIMIT + 1))
+        self.assertEqual(os.path.getsize(log), cli.LOG_LIMIT + 1)
+
+        with open(gate, 'w'):
+            pass
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            with suppress(FileNotFoundError):
+                if 'RuntimeError: next log entry' in read(log):
+                    break
+            time.sleep(0.02)
+        self.assertIn('RuntimeError: next log entry', read(log))
+        self.assertIn('stdout after rotation', read(log))
+        self.assertEqual(read(log + '.1'), 'y' * (cli.LOG_LIMIT + 1))
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(['stop']), 0)
+        self.assertEqual(out.getvalue(), 'stopped\n')
+        self.assertEqual(launched[0].wait(timeout=5), 0)
+        self.assertFalse(cli.lock_held(self.state))
+
+    def test_start_releases_reservation_after_spawn_failure_or_early_child_exit(self):
+        with mock.patch.object(notify, 'available', return_value=True), \
+                mock.patch.object(cli.subprocess, 'Popen', side_effect=OSError('spawn failed')), \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(['start']), 1)
+        self.assertIn('spawn failed', err.getvalue())
+        self.assertFalse(cli.lock_held(self.state))
+
+        entry = os.path.join(self.tmp.name, 'early-exit.py')
+        with open(entry, 'w') as handle:
+            handle.write('raise SystemExit(2)\n')
+        children = []
+        popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        with mock.patch.object(cli, 'ENTRY', entry), mock.patch.object(notify, 'available', return_value=True), \
+                mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(['start']), 0)
+        child = children[0]
+        try:
+            self.assertEqual(child.wait(timeout=5), 2)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+        self.assertFalse(cli.lock_held(self.state))
 
     def test_non_integer_interval_message(self):
         for argv in (['start', '--interval', '1.5'], ['run', '--poll-interval', 'abc']):
@@ -1275,7 +1424,9 @@ class HookInstallTest(TempState):
         self.quiet(cli.cmd_install_hook)
         self.assertEqual(os.readlink(self.settings), real)
         self.assertIn('claude_tee.py', read_json(real)['statusLine']['command'])
-        self.quiet(cli.cmd_uninstall_hook)
+        # Selecting the canonical file directly must find the symlink's restore record.
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': os.path.dirname(real)}):
+            self.assertEqual(self.quiet(cli.cmd_uninstall_hook), 0)
         self.assertEqual((os.readlink(self.settings), read_json(real)), (real, {'model': 'opus'}))
 
     def test_install_creates_missing_settings(self):
@@ -1299,9 +1450,24 @@ class HookInstallTest(TempState):
         original = {'type': 'command', 'command': 'bash ~/sl.sh'}
         self.write_settings({'statusLine': original})
         old = os.path.join(self.tmp.name, 'old', 'claude_tee.py')
+        record = os.path.join(self.state, 'claude-hook.json')
         with mock.patch.object(cli, 'TEE', old):
-            self.quiet(cli.cmd_install_hook)
+            self.assertEqual(self.quiet(cli.cmd_install_hook), 0)
+        old_settings = read(self.settings)
         self.assertIn(old, read_json(self.settings)['statusLine']['command'])
+        # origin/main wrote a flat record without the installed command.
+        legacy = {'original_statusLine': original}
+        with open(record, 'w') as handle:
+            json.dump(legacy, handle)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.quiet(cli.cmd_install_hook), 1)
+        self.assertEqual(read(self.settings), old_settings)
+        self.assertEqual(read_json(record), legacy)
+        with mock.patch.object(cli, 'TEE', old):
+            self.assertEqual(self.quiet(cli.cmd_install_hook), 0)
+            profiles = read_json(record)['profiles']
+            self.assertEqual(profiles[os.path.realpath(self.settings)]['installed_command'],
+                             cli.wrapped_command(original))
         self.assertEqual(self.quiet(cli.cmd_install_hook), 0)
         command = read_json(self.settings)['statusLine']['command']
         self.assertEqual(command, cli.wrapped_command(original))
@@ -1338,15 +1504,109 @@ class HookInstallTest(TempState):
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.cmd_install_hook(None), 0)
         self.assertEqual(out.getvalue(), 'already installed\n')
-        # A record from an earlier version (no installed_command) is completed, and still uninstalls.
-        original = {'type': 'command', 'command': 'bash ~/sl.sh'}
-        with open(record, 'w') as handle:
-            json.dump({'original_statusLine': original}, handle)
-        self.write_settings({'statusLine': dict(original, command=cli.wrapped_command(original))})
+
+    def test_fresh_install_uninstall_preserves_working_replacement(self):
+        shutil.rmtree(self.config)
         self.assertEqual(self.quiet(cli.cmd_install_hook), 0)
-        self.assertEqual(read_json(record)['installed_command'], cli.wrapped_command(original))
-        self.quiet(cli.cmd_uninstall_hook)
-        self.assertEqual(read_json(self.settings), {'statusLine': original})
+        record = os.path.join(self.state, 'claude-hook.json')
+        before_record = read(record)
+        custom = os.path.join(self.tmp.name, 'claude_tee.py')
+        shutil.copyfile(cli.TEE, custom)
+        script = os.path.join(self.tmp.name, 'custom.py')
+        with open(script, 'w') as handle:
+            handle.write('print("custom line")\n')
+        args = [sys.executable, '-I', '-B', custom, '--script', script]
+        result = subprocess.run(args, input='{}', text=True, capture_output=True, check=True, timeout=5)
+        self.assertEqual(result.stdout, 'custom line\n')
+        self.write_settings({'statusLine': {'type': 'command', 'command': shlex.join(args)}})
+        current = read(self.settings)
+        self.assertEqual(self.quiet(cli.cmd_uninstall_hook), 0)
+        self.assertEqual(read(self.settings), current)
+        self.assertEqual(read(record), before_record)
+        self.assertFalse(os.path.exists(self.settings + cli.BACKUP_SUFFIX))
+
+    def test_profiles_with_shared_state_restore_independently(self):
+        for other_command in ('echo one', 'echo two'):
+            with self.subTest(other_command=other_command):
+                one = {'type': 'command', 'command': 'echo one', 'padding': 1}
+                two = {'type': 'command', 'command': other_command, 'padding': 2}
+                self.write_settings({'statusLine': one})
+                self.assertEqual(self.quiet(cli.cmd_install_hook), 0)
+                with tempfile.TemporaryDirectory(dir=self.tmp.name) as other:
+                    settings = os.path.join(other, 'settings.json')
+                    with open(settings, 'w') as handle:
+                        json.dump({'statusLine': two}, handle)
+                    with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': other}):
+                        self.assertEqual(self.quiet(cli.cmd_install_hook), 0)
+                    installed = read(settings)
+                    self.assertEqual(self.quiet(cli.cmd_uninstall_hook), 0)
+                    self.assertEqual(read_json(self.settings), {'statusLine': one})
+                    self.assertEqual(read(settings), installed)
+                    record = os.path.join(self.state, 'claude-hook.json')
+                    self.assertEqual(set(read_json(record)['profiles']), {os.path.realpath(settings)})
+                    with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': other}):
+                        self.assertEqual(self.quiet(cli.cmd_uninstall_hook), 0)
+                    self.assertEqual(read_json(settings), {'statusLine': two})
+                    self.assertFalse(os.path.exists(record))
+
+    def test_legacy_record_without_backup_requires_exact_explicit_adoption(self):
+        record = os.path.join(self.state, 'claude-hook.json')
+        command = cli.wrapped_command(None)
+        legacy = {'original_statusLine': None, 'installed_command': command}
+        with open(record, 'w') as handle:
+            json.dump(legacy, handle)
+        self.write_settings({'statusLine': {'type': 'command', 'command': command}})
+        before = read(self.settings)
+        backup = self.settings + cli.BACKUP_SUFFIX
+        with open(backup, 'w') as handle:
+            json.dump({'statusLine': {'command': 'echo conflicting'}}, handle)
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(['install-claude-hook', '--adopt-legacy']), 1)
+        self.assertIn('conflicts', err.getvalue())
+        self.assertEqual(read_json(record), legacy)
+        os.unlink(backup)
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.quiet(cli.cmd_uninstall_hook), 1)
+        self.assertIn('--adopt-legacy', err.getvalue())
+        self.assertEqual(read(self.settings), before)
+        self.assertEqual(read_json(record), legacy)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(['install-claude-hook', '--adopt-legacy']), 0)
+        self.assertEqual(read(self.settings), before)
+        profiles = read_json(record)['profiles']
+        self.assertEqual(profiles, {os.path.realpath(self.settings): legacy})
+        self.assertEqual(self.quiet(cli.cmd_uninstall_hook), 0)
+        self.assertEqual(read_json(self.settings), {})
+        self.assertFalse(os.path.exists(record))
+
+    def test_failed_claude_repoint_leaves_recoverable_ownership(self):
+        original = {'statusLine': {'type': 'command', 'command': 'echo custom'}}
+        self.write_settings(original)
+        old = os.path.join(self.tmp.name, 'older-checkout', 'claude_tee.py')
+        with mock.patch.object(cli, 'TEE', old):
+            self.assertEqual(self.quiet(cli.cmd_install_hook), 0)
+        old_settings = read_json(self.settings)
+        record = os.path.join(self.state, 'claude-hook.json')
+        with mock.patch.object(cli, 'write_settings', side_effect=OSError('settings write denied')), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(self.quiet(cli.cmd_install_hook), 1)
+        self.assertEqual(read_json(self.settings), old_settings)
+        self.assertEqual(read_json(self.settings + cli.REPOINT_BACKUP_SUFFIX), old_settings)
+        write = cli.write_claude_records
+        def fail_final_write(path, records):
+            entry = records['profiles'][os.path.realpath(self.settings)]
+            if 'pending_command' not in entry:
+                raise OSError('record write denied')
+            write(path, records)
+        with mock.patch.object(cli, 'write_claude_records', side_effect=fail_final_write), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(self.quiet(cli.cmd_install_hook), 1)
+        current = read_json(self.settings)['statusLine']['command']
+        self.assertEqual(current, cli.wrapped_command(original['statusLine']))
+        staged = read_json(record)['profiles'][os.path.realpath(self.settings)]
+        self.assertEqual(staged['pending_command'], current)
+        self.assertEqual(self.quiet(cli.cmd_uninstall_hook), 0)
+        self.assertEqual(read_json(self.settings), original)
         self.assertFalse(os.path.exists(record))
 
     def test_repoint_saves_fresh_backup(self):
@@ -1362,14 +1622,22 @@ class HookInstallTest(TempState):
                         json.dump({'model': 'x'}, handle)
                     with mock.patch.object(cli, attribute, os.path.join(self.tmp.name, 'old', script)):
                         self.quiet(install)
-                    os.unlink(path + '.bak-ai-usages')
+                    first_backup = read(path + cli.BACKUP_SUFFIX)
                     settings = dict(read_json(path), model='changed since install')
                     with open(path, 'w') as handle:
                         json.dump(settings, handle)
-                    with redirect_stdout(io.StringIO()) as out:
+                    record = os.path.join(self.state, 'claude-hook.json' if name == 'claude' else 'statuslines.json')
+                    before = read(record)
+                    with mock.patch.object(cli.shutil, 'copy2', side_effect=OSError('backup denied')), \
+                            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                         install(None)
+                    self.assertEqual(read(record), before)
+                    self.assertEqual(read_json(path), settings)
+                    with redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(install(None), 0)
                     self.assertIn('updated to this checkout', out.getvalue())
-                    self.assertEqual(read_json(path + '.bak-ai-usages'), settings)
+                    self.assertEqual(read(path + cli.BACKUP_SUFFIX), first_backup)
+                    self.assertEqual(read_json(path + cli.REPOINT_BACKUP_SUFFIX), settings)
                     self.assertNotIn('/old/', read_json(path)['statusLine']['command'])
 
     def test_uninstall_without_statusline_removes_key(self):

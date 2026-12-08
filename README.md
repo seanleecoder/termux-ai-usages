@@ -59,9 +59,9 @@ Set Termux's battery usage to Unrestricted so Android does not stop it.
 | `--poll-interval SECONDS` | 180 | how often each CLI is asked for live usage; 0 turns live reads off |
 
 Before upgrading or moving a checkout with a running notifier, stop it with
-that checkout's `ai-usages stop` and start it again afterwards. After moving
-the checkout, run `install-claude-hook` and `install-statuslines` again: they
-re-point the existing hooks at the new location.
+that checkout's `ai-usages stop` and start it again afterwards. For hooks set
+up before this release, follow [Moving an older checkout](#moving-an-older-checkout)
+before moving.
 
 ### Start at boot
 
@@ -115,13 +115,18 @@ them.
   agy every quota bucket's numbers), `snapshot.json` (what the notification
   shows), `claude-hook.json` and `statuslines.json` (your original statusLine
   settings, to restore them), `run.log` (errors, which can include file
-  paths; rotated to `run.log.1` above 1 MiB) and lock and PID files.
-- **Changes your configuration** only through the install commands:
-  `install-claude-hook` edits `~/.claude/settings.json` and
-  `install-statuslines` edits `~/.gemini/antigravity-cli/settings.json` and
-  `~/.codex/config.toml`. Each first saves a copy beside the original as
-  `*.bak-ai-usages`. These copies hold everything the original holds (for
-  example an `env` block) and are not deleted on uninstall.
+  paths). The daemon rotates `run.log` to `run.log.1` at startup or before
+  writing the next distinct error if the current log exceeds 1 MiB. The
+  directory also holds lock and PID files.
+- **Changes your configuration** through the hook and status line install and
+  uninstall commands. Claude uses `~/.claude/settings.json`, agy uses
+  `~/.gemini/antigravity-cli/settings.json`, and Codex uses
+  `~/.codex/config.toml`. Install saves existing settings as `*.bak-ai-usages`.
+  Repointing an installed Claude or agy hook saves the immediately preceding
+  settings as `*.bak-ai-usages.repoint` and keeps the original install backup.
+  Both backups can contain everything in the settings file, including an
+  `env` block. Uninstall leaves the backups in place. If older code already
+  replaced an install backup during a move, that copy cannot be reconstructed.
 - **Runs:** the four CLIs (from the state directory, never your project
   directory), `termux-notification`, and, through the Claude hook, your
   original status line command, through the shell exactly as Claude Code would.
@@ -134,7 +139,8 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 `install-claude-hook` wraps Claude Code's `statusLine` command so each redraw
 also saves the plan usage it receives. The status line output stays exactly
-the same, and `uninstall-claude-hook` restores the original setting. If
+the same. `uninstall-claude-hook` restores the original setting only while the
+recorded command is still installed in that settings file. If
 `~/.claude/settings.json` does not exist yet, it is created. Any tool that
 later rewrites `statusLine` replaces the wrapper; run `install-claude-hook`
 again. Without the hook, Claude usage still comes from `claude -p /usage`.
@@ -160,6 +166,24 @@ ai-usages uninstall-statuslines
   status_line = ["project-name"]
   ```
 
+### Moving an older checkout
+
+For hooks installed by an earlier version, update ai-usages at the old
+location and run `install-claude-hook` and `install-statuslines` there before
+moving. The installers can then record the exact commands they own. If the
+Claude installer cannot verify the old record from a backup and you know
+which Claude profile it belongs to, select that profile with
+`CLAUDE_CONFIG_DIR` as usual and run `ai-usages install-claude-hook --adopt-legacy`.
+This binds the old restore record after checking the exact hook command.
+
+After moving, run both installers from the new checkout to repoint recorded
+hooks. If you already moved and the old command cannot be verified, keep a
+copy of the current settings file. Restore only its `statusLine` field from a
+backup you can verify belongs to that file, or from the original status line
+value in a restore record you can verify belongs to that profile. If the
+verified original had no status line, remove that field. Keep the rest of the
+current settings and run the installer from the new checkout.
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -167,6 +191,12 @@ ai-usages uninstall-statuslines
 | `AI_USAGES_STATE` | `~/.local/state/ai-usages` | state directory |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's settings, as Claude Code uses it |
 | `CODEX_HOME` | `~/.codex` | Codex's sessions and config, as Codex uses it |
+
+Set the same absolute `AI_USAGES_STATE` path in the environment of ai-usages,
+Claude, and agy if you override the default and use the hooks. The CLI
+resolves relative state paths from its invocation directory. A standalone
+hook still displays its status line with a relative override and skips
+saving usage data.
 
 ## Troubleshooting
 
