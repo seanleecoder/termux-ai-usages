@@ -728,6 +728,116 @@ print(sys.argv[2])
                 pass
 
 
+class GrokFailureNoteTest(TempState):
+    """A failed `grok usage` gets a fixed note chosen by its stderr; the stderr itself is never shown."""
+
+    TIMED_OUT = "Error: Couldn't load usage: the operation timed out"
+
+    def failing(self, stderr, code=1):
+        return collectors.Grok(self.state, command=[
+            sys.executable, '-I', '-B', '-c',
+            'import sys; sys.stderr.buffer.write(sys.argv[1].encode("utf-8", "surrogateescape")); '
+            'sys.exit(int(sys.argv[2]))', stderr, str(code)])
+
+    def note(self, stderr, code=1):
+        provider = self.failing(stderr, code).collect(NOW)
+        self.assertEqual(provider['windows'], [])
+        return provider['note']
+
+    def test_each_category(self):
+        cases = [
+            (self.TIMED_OUT, 'grok usage timed out (exit 1)'),
+            ('Error: error sending request: ETIMEDOUT', 'grok usage timed out (exit 1)'),
+            ("`grok usage` can\u2019t show your plan's usage here yet. Run /usage inside grok instead.",
+             'grok usage is not available for this plan'),
+            ("`grok usage` can't show your plan's usage here yet.", 'grok usage is not available for this plan'),
+            ('Error: Not logged in', 'grok usage needs sign-in (exit 1): run grok login'),
+            ('You are not signed in. Run `grok login`.', 'grok usage needs sign-in (exit 1): run grok login'),
+            ('Error: HTTP 401 Unauthorized', 'grok usage needs sign-in (exit 1): run grok login'),
+            ('Error: Rate limit exceeded', 'grok usage rate-limited (exit 1)'),
+            ('Error: status 429', 'grok usage rate-limited (exit 1)'),
+            ('Error: error sending request for url', 'grok usage network error (exit 1)'),
+            ('Error: connection refused', 'grok usage network error (exit 1)'),
+            ('Error: DNS lookup failed', 'grok usage network error (exit 1)'),
+            ('Error: 502 Bad Gateway', 'grok usage network error (exit 1)'),
+            ('[grok-termux] update recovery pending (try: grok --termux-rollback)\n',
+             'grok-termux wrapper failed (exit 1): run grok --termux-status'),
+            ('Error: build 4290 failed; padns', 'grok usage failed (exit 1)'),   # whole words only
+            ('private-detail', 'grok usage failed (exit 1)'),
+            ('', 'grok usage failed (exit 1)'),
+        ]
+        for stderr, note in cases:
+            with self.subTest(stderr=stderr):
+                self.assertEqual(self.note(stderr), note)
+        self.assertEqual(self.note(self.TIMED_OUT, code=2), 'grok usage timed out (exit 2)')
+
+    def test_case_and_terminal_escapes_do_not_hide_the_message(self):
+        for stderr in ('\x1b[1;31mERROR\x1b[0m: THE OPERATION TIMED OUT\n',
+                       '\x1b]0;title\x07Error: \x1b[33mtimed\x1b[0m out', 'Error: Timed Out\r\n'):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(self.note(stderr), 'grok usage timed out (exit 1)')
+
+    def test_wrapper_warning_before_a_grok_error_is_not_the_cause(self):
+        stderr = '[grok-termux] warning: deno in /x not patched (workflows will not start)\n' + self.TIMED_OUT + '\n'
+        self.assertEqual(self.note(stderr), 'grok usage timed out (exit 1)')
+
+    def test_stderr_text_never_reaches_the_note(self):
+        for stderr in ('Error: private-detail timed out', 'private-detail\n[grok-termux] private-detail'):
+            with self.subTest(stderr=stderr):
+                self.assertNotIn('private', self.note(stderr))
+
+    def test_large_stderr_is_read_at_both_ends_only(self):
+        dump = 'x' * 40000 + '\n'
+        self.assertEqual(self.note(self.TIMED_OUT + '\n' + dump), 'grok usage timed out (exit 1)')
+        self.assertEqual(self.note(dump + self.TIMED_OUT + '\n'), 'grok usage timed out (exit 1)')
+        self.assertEqual(self.note(dump + self.TIMED_OUT + '\n' + dump), 'grok usage failed (exit 1)')
+
+    def test_bounded_text(self):
+        with tempfile.TemporaryFile() as handle:
+            handle.write(b'abc\xff')
+            self.assertEqual(collectors.bounded_text(handle), 'abc\ufffd')
+            handle.seek(0)
+            handle.truncate()
+            handle.write(b'a' * 10 + b'b' * 10)
+            self.assertEqual(collectors.bounded_text(handle, limit=8), 'aaaa\nbbbb')
+
+    def test_notification_shows_the_note_with_and_without_a_reading(self):
+        note = 'grok usage timed out (exit 1)'
+        self.assertEqual(notify.render([self.failing(self.TIMED_OUT).collect(NOW)], NOW), ('GB ?', f'GB: {note}'))
+        grok = collectors.Grok(self.state, every=1, command=['fake-grok'])
+        with mock.patch.object(grok, 'run', side_effect=[(collectors.grok_provider(GROK_OUTPUT, NOW), None),
+                                                         (None, note)]):
+            grok.collect(NOW)
+            self.assertTrue(notify.line(grok.collect(NOW + 1), NOW + 1).endswith(f'[{note}]'))
+
+    def test_stderr_noise_on_success_is_ignored(self):
+        grok = collectors.Grok(self.state, command=[
+            sys.executable, '-I', '-B', '-c',
+            'import sys; sys.stderr.write("Error: timed out\\n"); print(sys.argv[1])', json.dumps(GROK_OUTPUT)])
+        self.assertEqual(grok.collect(NOW), collectors.grok_provider(GROK_OUTPUT, NOW))
+
+    def test_descendant_holding_stderr_does_not_delay_a_failure(self):
+        pid_path = os.path.join(self.state, 'stub-child.pid')
+        stub = '''import subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])
+with open(sys.argv[1], 'w') as handle:
+    handle.write(str(child.pid))
+sys.stderr.write("Error: Couldn't load usage: the operation timed out\\n")
+sys.exit(1)
+'''
+        grok = collectors.Grok(self.state, command=[sys.executable, '-c', stub, pid_path], timeout=5)
+        try:
+            start = time.monotonic()
+            self.assertEqual(grok.collect(NOW)['note'], 'grok usage timed out (exit 1)')
+            self.assertLess(time.monotonic() - start, 4)
+        finally:
+            try:
+                with open(pid_path) as handle:
+                    os.kill(int(handle.read()), signal.SIGTERM)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+
+
 class MissingCliTest(TempState):
     """Tools that are not installed are hidden unless they left data; bad output never raises."""
 
