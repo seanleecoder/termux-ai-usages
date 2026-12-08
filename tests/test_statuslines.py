@@ -151,6 +151,46 @@ class InstallStatuslinesTest(unittest.TestCase):
         self.assertEqual(read_json(self.agy)['statusLine']['command'], 'mine.sh')
         self.assertEqual(read(self.codex), 'model = "m"\n')
 
+    def test_custom_agy_command_and_record_ownership(self):
+        record = os.path.join(os.environ['AI_USAGES_STATE'], 'statuslines.json')
+        old = os.path.join(self.tmp.name, 'old', 'agy_statusline.py')
+        mine = {'type': 'command', 'command': f'python3 -I {self.tmp.name}/mine/agy_statusline.py'}
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                with open(self.agy, 'w') as handle:
+                    json.dump({'model': 'x'}, handle)
+                with mock.patch.object(cli, 'AGY_STATUSLINE', old):
+                    self.quiet(cli.cmd_install_statuslines)
+                if legacy:  # written by an earlier version, without installed_command
+                    saved = read_json(record)
+                    del saved['agy']['installed_command']
+                    with open(record, 'w') as handle:
+                        json.dump(saved, handle)
+                with open(self.agy, 'w') as handle:
+                    json.dump({'statusLine': mine}, handle)
+                self.assertIn('left alone', self.quiet(cli.cmd_install_statuslines))
+                self.assertIn('left alone', self.quiet(cli.cmd_uninstall_statuslines))
+                self.assertEqual(read_json(self.agy), {'statusLine': mine})
+        # A legacy record still uninstalls this checkout's command, and the record goes with it.
+        with open(self.agy, 'w') as handle:
+            json.dump({'statusLine': {'type': 'command', 'command': cli.agy_command()}}, handle)
+        with open(record, 'w') as handle:
+            json.dump({'agy': {'original_statusLine': None}}, handle)
+        self.assertIn('restored', self.quiet(cli.cmd_uninstall_statuslines))
+        self.assertEqual(read_json(self.agy), {})
+        self.assertFalse(os.path.exists(record))
+        # After an install and uninstall, a later custom command, even at the old path, is left alone.
+        with mock.patch.object(cli, 'AGY_STATUSLINE', old):
+            self.quiet(cli.cmd_install_statuslines)
+            self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertNotIn('agy', read_json(record) or {})
+        with mock.patch.object(cli, 'AGY_STATUSLINE', old):
+            at_old = {'type': 'command', 'command': cli.agy_command()}
+        with open(self.agy, 'w') as handle:
+            json.dump({'statusLine': at_old}, handle)
+        self.assertIn('left alone', self.quiet(cli.cmd_install_statuslines))
+        self.assertEqual(read_json(self.agy), {'statusLine': at_old})
+
     def test_symlinked_configs_stay_links(self):
         dotfiles = os.path.join(self.tmp.name, 'dotfiles')
         os.makedirs(dotfiles)

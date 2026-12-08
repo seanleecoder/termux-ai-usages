@@ -5,7 +5,8 @@ import tempfile
 
 
 def state_dir():
-    path = os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages')
+    # Absolute, so a daemon started with the state directory as its cwd resolves the same path.
+    path = os.path.abspath(os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages'))
     os.makedirs(path, mode=0o700, exist_ok=True)
     return path
 

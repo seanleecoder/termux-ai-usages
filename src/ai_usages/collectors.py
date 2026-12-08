@@ -697,7 +697,11 @@ def grok_provider(data, now):
         return None
     used = data.get('usedPercent')
     # Above 100 is kept as reported (overage), like the Claude and Codex readings.
-    if not known(used) or not math.isfinite(used) or used < 0:
+    try:
+        finite = known(used) and math.isfinite(used)
+    except OverflowError:  # an integer too large for a float
+        return None
+    if not finite or used < 0:
         return None
     period = data.get('period')
     label = GROK_PERIODS.get(period, 'plan') if isinstance(period, str) else 'plan'
