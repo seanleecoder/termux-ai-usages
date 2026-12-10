@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The notifier can run under Termux services, whose supervisor restarts it
+  after an exit. The README covers setting it up, starting it at boot with
+  its own Termux:Boot script, and returning to the regular daemon.
 - A failed Grok Build poll now says why when grok's error is recognized
   (timed out, sign-in needed, rate-limited, network error, plan not supported,
   grok-termux wrapper failure) instead of only `grok usage failed (exit 1)`.
