@@ -59,9 +59,85 @@ Set Termux's battery usage to Unrestricted so Android does not stop it.
 | `--poll-interval SECONDS` | 180 | how often each CLI is asked for live usage; 0 turns live reads off |
 
 Before upgrading or moving a checkout with a running notifier, stop it with
-that checkout's `ai-usages stop` and start it again afterwards. For hooks set
-up before this release, follow [Moving an older checkout](#moving-an-older-checkout)
-before moving.
+that checkout's `ai-usages stop` or, for a supervised notifier, `sv down ai-usages`.
+If you move a supervised checkout, update the path in its `run` script before
+starting it again. For hooks set up before this release, follow
+[Moving an older checkout](#moving-an-older-checkout) before moving.
+
+### Supervise with Termux services
+
+If you already use `termux-services`, run the notifier under its supervisor so
+it can restart after an exit. The service records its PID at startup, its exit
+status, and foreground errors in `$PREFIX/var/log/sv/ai-usages/current`.
+
+In a Termux shell with the service supervisor running, prepare a disabled
+service. Adjust the checkout path, the absolute state path, and the CLI paths
+in `run` to match your setup. Add any custom provider config paths and poll
+options there too.
+
+```sh
+(
+    set -eu
+    umask 077
+    service="$PREFIX/var/service/ai-usages"
+    if [ -e "$service" ] || [ -L "$service" ]; then
+        printf 'Service already exists at %s\n' "$service" >&2
+        exit 1
+    fi
+    stage=$(mktemp -d "$PREFIX/var/ai-usages.XXXXXX")
+    mkdir "$stage/log"
+    touch "$stage/down"
+
+    cat > "$stage/run" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+exec 2>&1
+umask 077
+export PATH="/data/data/com.termux/files/usr/bin:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.bun/bin"
+export AI_USAGES_STATE="$HOME/.local/state/ai-usages"
+mkdir -p "$AI_USAGES_STATE" && cd "$AI_USAGES_STATE" || exit 1
+printf 'started pid=%s\n' "$$"
+exec "$HOME/termux-ai-usages/ai-usages" run
+EOF
+
+    cat > "$stage/finish" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+exec 2>&1
+printf 'exited code=%s wait_status=%s\n' "$1" "$2"
+EOF
+
+    cat > "$stage/log/run" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+umask 077
+export LOGDIR=/data/data/com.termux/files/usr/var/log
+exec /data/data/com.termux/files/usr/share/termux-services/svlogger
+EOF
+
+    chmod 700 "$stage/run" "$stage/finish" "$stage/log/run"
+    mv -nT "$stage" "$service"
+    if [ -d "$stage" ]; then
+        printf 'Service already exists. The staged files are at %s\n' "$stage" >&2
+        exit 1
+    fi
+)
+```
+
+If the regular daemon is running, stop it with `ai-usages stop` using the same
+state directory and wait for it to exit. Disable any Termux:Boot script that
+starts the regular daemon. Once `sv status ai-usages` reports that the service
+is down, use `sv up ai-usages` to start it for a trial. Check that the snapshot
+and Android notification update before using `sv-enable ai-usages` to start it
+automatically whenever the Termux supervisor starts.
+
+Use `sv down ai-usages` to stop it for the current supervisor session, or
+`sv-disable ai-usages` to keep it down across supervisor restarts. Running
+`ai-usages stop` on a supervised process can cause the supervisor to restart
+it. To return to the regular daemon, disable the service, wait for it to stop,
+and then run `ai-usages start`.
+
+If the notification goes stale, compare `sv status ai-usages`, the timestamp
+of `snapshot.json` in the state directory, and the service log. An `exited`
+line records how the notifier process ended. A snapshot that advances while
+the card stays stale points to the notification delivery path.
 
 ### Start at boot
 
