@@ -777,7 +777,9 @@ class Grok:
                     return None, grok_failure_note(bounded_text(errors), result.returncode)
                 output.seek(0)
                 provider = grok_provider(json.load(output), now)
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except subprocess.TimeoutExpired:
+            return None, 'grok usage timed out'  # killed by our own limit, so no exit status
+        except OSError as error:
             return None, f'grok usage failed: {type(error).__name__}'
         except (ValueError, RecursionError):
             provider = None

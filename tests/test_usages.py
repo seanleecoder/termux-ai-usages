@@ -702,7 +702,7 @@ class GrokTest(TempState):
     def test_cli_errors_have_generic_notes(self):
         for source, note, timeout in [('print("private-detail")', 'grok usage gave no plan data', 10),
                                       ('raise SystemExit("private-detail")', 'grok usage failed (exit 1)', 10),
-                                      ('import time; time.sleep(10)', 'grok usage failed: TimeoutExpired', 1)]:
+                                      ('import time; time.sleep(10)', 'grok usage timed out', 1)]:
             with self.subTest(note=note):
                 grok = collectors.Grok(self.state, command=[sys.executable, '-c', source], timeout=timeout)
                 provider = grok.collect(NOW)
