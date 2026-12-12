@@ -225,6 +225,9 @@ What's contributing to your usage?
   95%  Check which models your subagents use
 """
 
+SESSION_PROGRESS = 'Current session: 11% used · 2h 53m of 5h · resets Dec 12, 7am (UTC)'
+WEEK_PROGRESS = 'Current week (all models): 22% used · day 2 of 7 · resets Dec 17, 1pm (UTC)'
+
 
 class ClaudeLiveTest(TempState):
     def test_parse_usage_text(self):
@@ -233,6 +236,33 @@ class ClaudeLiveTest(TempState):
         self.assertEqual(windows, [
             {'label': '5h', 'used': 16.0, 'resets_at': collectors.iso_epoch('2026-12-06T11:49:00Z')},
             {'label': '7d', 'used': 12.0, 'resets_at': collectors.iso_epoch('2026-12-10T12:59:00Z')}])
+
+    def test_parse_usage_with_progress(self):
+        now = collectors.iso_epoch('2026-12-12T05:00:00Z')
+        session = collectors.iso_epoch('2026-12-12T07:00:00Z')
+        week = collectors.iso_epoch('2026-12-17T13:00:00Z')
+        text = '\n'.join([SESSION_PROGRESS, WEEK_PROGRESS,
+                          'Current week (Sonnet only): 33% used · day 2 of 7',
+                          '  95%  Check which models your subagents use'])
+        self.assertEqual(collectors.claude_usage_windows(text, now), [
+            {'label': '5h', 'used': 11, 'resets_at': session, 'reset_hour': session},
+            {'label': '7d', 'used': 22, 'resets_at': week, 'reset_hour': week}])
+
+    def test_short_progress_and_legacy_lines_without_resets(self):
+        for duration in ('3h', '14m'):
+            with self.subTest(duration=duration):
+                text = (f'Current session: 1.5% used · {duration} of 5h\n'
+                        'Current week (all models): 22% used\n'
+                        '  · resets 4pm (UTC)')
+                self.assertEqual(collectors.claude_usage_windows(text, NOW), [
+                    {'label': '5h', 'used': 1.5, 'resets_at': None},
+                    {'label': '7d', 'used': 22, 'resets_at': None}])
+
+    def test_unknown_progress_does_not_count_as_usage(self):
+        text = 'Current session: 11% used · unknown · resets 7am (UTC)'
+        provider = collectors.Claude(self.state, command=self.fake_claude(text)).collect(NOW)
+        self.assertEqual(provider['windows'], [])
+        self.assertEqual(provider['note'], 'claude /usage gave no usage (exit 0)')
 
     def test_reset_variants(self):
         now = collectors.iso_epoch('2026-12-30T22:00:00Z')
@@ -272,6 +302,26 @@ class ClaudeLiveTest(TempState):
         self.assertEqual(os.path.realpath(seen['cwd']), os.path.realpath(self.state))
         self.assertEqual(provider['captured_at'], NOW)
         self.assertEqual([w['used'] for w in provider['windows']], [16.0, 12.0])
+
+    def test_progress_polls_refresh_only_reported_windows(self):
+        now = collectors.iso_epoch('2026-12-12T05:00:00Z')
+        exact = collectors.iso_epoch('2026-12-12T07:15:00Z')
+        week = collectors.iso_epoch('2026-12-17T13:00:00Z')
+        claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 11, 'resets_at': exact}}}),
+                        now - 3600)
+        live = collectors.Claude(self.state, command=self.fake_claude(SESSION_PROGRESS + '\n' + WEEK_PROGRESS))
+        provider = live.collect(now)
+        self.assertIsNone(provider['note'])
+        self.assertEqual(provider['windows'], [
+            {'label': '5h', 'used': 11, 'resets_at': exact, 'captured_at': now},
+            {'label': '7d', 'used': 22, 'resets_at': week, 'captured_at': now}])
+
+        for text, stamp, expected in [(SESSION_PROGRESS, now + 60, [now + 60, now]),
+                                      (WEEK_PROGRESS, now + 120, [now + 60, now + 120])]:
+            live.command = self.fake_claude(text)
+            provider = live.collect(stamp, force=True)
+            self.assertIsNone(provider['note'])
+            self.assertEqual([w['captured_at'] for w in provider['windows']], expected)
 
     def test_newer_statusline_wins_and_cache(self):
         live = collectors.Claude(self.state, command=self.fake_claude(USAGE_TEXT))
