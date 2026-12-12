@@ -89,8 +89,12 @@ def claude(state, record=None):
 
 MONTHS = {name: number for number, name in enumerate(
     ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'), 1)}
-USAGE_LINE = re.compile(r'^\s*Current (session|week \(all models\)):\s*(\d+(?:\.\d+)?)% used'
-                        r'(?:\s*·\s*resets\s+(.+?))?\s*$', re.MULTILINE | re.IGNORECASE)
+# Claude Code 2.1.346 also prints progress between usage and the optional reset.
+USAGE_LINE = re.compile(
+    r'^[ \t]*Current (session|week \(all models\)):[ \t]*(\d+(?:\.\d+)?)% used'
+    r'(?:[ \t]*·[ \t]*(?:(?:\d+h(?: \d+m)?|\d+m) of 5h|day \d+ of 7))?'
+    r'(?:[ \t]*·[ \t]*resets[ \t]+(.+?))?[ \t]*\r?$',
+    re.MULTILINE | re.IGNORECASE)
 RESET = re.compile(r'^(?:(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2}),?\s+)?(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*'
                    r'(?P<ampm>am|pm)\s*(?:\((?P<tz>[^)]*)\))?$', re.IGNORECASE)
 

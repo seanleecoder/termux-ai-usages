@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Live Claude usage refreshes again when `/usage` includes progress such
+  as `2h 53m of 5h` or `day 2 of 7`.
+
 ## 0.2.0
 
 - The notifier can run under Termux services, whose supervisor restarts it
