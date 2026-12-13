@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+- `install-statuslines` now also sets a Claude Code status line,
+  `claude_statusline.py`, in the format agy's already matched:
+  `dir · 5h 34% · 7d 61% ↻3d · ctx 42%`. It saves the plan usage itself, so it
+  needs no `install-claude-hook`, and the hook leaves it unwrapped. An existing
+  Claude status line is left alone; `uninstall-statuslines` restores the
+  original. Restore records are kept per Claude settings profile.
+- The agy/Claude format test and the byte-for-byte hook test now always run,
+  against the bundled status line.
+
 ## 0.2.1
 
 - Live Claude usage refreshes again when `/usage` includes progress such

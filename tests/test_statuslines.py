@@ -1,17 +1,19 @@
 import io
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
+from pathlib import Path
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 
-from ai_usages import __main__ as cli, agy_statusline  # noqa: E402
+from ai_usages import __main__ as cli, agy_statusline, claude_statusline  # noqa: E402
 from ai_usages.state import read_json  # noqa: E402
 
 def read(path):
@@ -19,8 +21,9 @@ def read(path):
         return handle.read()
 
 
-# Optional: a Claude Code statusline script whose format agy_statusline.py should match.
-STATUSLINE = os.environ.get('AI_USAGES_CLAUDE_STATUSLINE', '')
+# The Claude Code status line whose format agy_statusline.py must match: the bundled one,
+# unless AI_USAGES_CLAUDE_STATUSLINE names another.
+STATUSLINE = os.environ.get('AI_USAGES_CLAUDE_STATUSLINE') or claude_statusline.__file__
 
 
 def agy_payload(**quota):
@@ -66,11 +69,10 @@ class AgyStatuslineTest(unittest.TestCase):
         out = self.run_script(agy).stdout
         self.assertEqual(out, 'ai-usages · 5h 34% · 7d 61% ↻3d · ctx 42%\n'.replace('ai-usages', '\033[36mai-usages\033[0m')
                          .replace('61%', '\033[33m61%\033[0m'))
-        if os.path.isfile(STATUSLINE):
-            direct = subprocess.run([sys.executable, '-I', STATUSLINE], input=json.dumps(claude),
-                                    capture_output=True, text=True, timeout=30).stdout
-            # Claude's countdown comes from resets_at; strip it and compare the rest.
-            self.assertEqual(out.replace(' ↻3d', ''), direct.replace(' ↻now', ''))
+        direct = subprocess.run([sys.executable, '-I', '-B', STATUSLINE], input=json.dumps(claude),
+                                capture_output=True, text=True, env=dict(os.environ), timeout=30).stdout
+        # Claude's countdown comes from resets_at; strip it and compare the rest.
+        self.assertEqual(out.replace(' ↻3d', ''), direct.replace(' ↻now', ''))
 
     def test_unknown_quota_and_bad_input(self):
         self.assertEqual(self.run_script(agy_payload()).stdout, '\033[36mai-usages\033[0m · usage ? · ctx 42%\n')
@@ -111,9 +113,14 @@ class InstallStatuslinesTest(unittest.TestCase):
         self.codex = os.path.join(home, '.codex/config.toml')
         os.makedirs(os.path.dirname(self.codex))
         patcher = mock.patch.dict(os.environ, {'HOME': home, 'AI_USAGES_STATE': os.path.join(home, 'state'),
-                                               'CODEX_HOME': os.path.dirname(self.codex)})
+                                               'CODEX_HOME': os.path.dirname(self.codex),
+                                               'CLAUDE_CONFIG_DIR': os.path.join(home, 'no-claude')})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # These cases are agy's and Codex's: without a Claude install the Claude step skips.
+        which = mock.patch.object(cli.shutil, 'which', return_value=None)
+        which.start()
+        self.addCleanup(which.stop)
 
     def quiet(self, func):
         with redirect_stdout(io.StringIO()) as out:
@@ -309,6 +316,347 @@ class InstallStatuslinesTest(unittest.TestCase):
                 self.assertEqual(sorted(record), ['codex'])
                 self.quiet(cli.cmd_uninstall_statuslines)
                 self.assertNotIn('"context-used"', read(self.codex))
+
+
+class ClaudeInstallStatuslinesTest(unittest.TestCase):
+    """The Claude step of install-statuslines: ownership, repoint, profiles and restore."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        home = self.tmp.name
+        self.config = os.path.join(home, 'claude')
+        os.makedirs(self.config)
+        self.settings = os.path.join(self.config, 'settings.json')
+        self.record = os.path.join(home, 'state', 'statuslines.json')
+        # No agy settings and no Codex config: their steps only report "skipped" here.
+        patcher = mock.patch.dict(os.environ, {'HOME': home, 'AI_USAGES_STATE': os.path.join(home, 'state'),
+                                               'CODEX_HOME': os.path.join(home, '.codex'),
+                                               'CLAUDE_CONFIG_DIR': self.config})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, data, path=None):
+        with open(path or self.settings, 'w') as handle:
+            json.dump(data, handle)
+
+    def quiet(self, func):
+        with redirect_stdout(io.StringIO()) as out:
+            func(None)
+        return out.getvalue()
+
+    def test_install_and_uninstall_round_trip(self):
+        original = {'model': 'opus', 'statusLine': {'type': 'command', 'command': '', 'padding': 0}}
+        self.write(original)
+        os.chmod(self.settings, 0o640)
+        self.assertIn('claude: status line set', self.quiet(cli.cmd_install_statuslines))
+        settings = read_json(self.settings)
+        self.assertEqual(settings['model'], 'opus')
+        self.assertEqual(settings['statusLine'], {'type': 'command', 'command': cli.claude_command(), 'padding': 0})
+        self.assertEqual(os.stat(self.settings).st_mode & 0o777, 0o640)
+        self.assertEqual(read_json(self.settings + cli.BACKUP_SUFFIX), original)
+        self.assertEqual(read_json(self.record)['claude'], {os.path.realpath(self.settings): {
+            'original_statusLine': original['statusLine'], 'installed_command': cli.claude_command()}})
+        self.assertIn('claude: already installed', self.quiet(cli.cmd_install_statuslines))
+        self.assertIn('claude: original statusLine restored', self.quiet(cli.cmd_uninstall_statuslines))
+        self.assertEqual(read_json(self.settings), original)
+        self.assertFalse(os.path.exists(self.record))
+        self.assertIn('claude: nothing to restore', self.quiet(cli.cmd_uninstall_statuslines))
+
+    def test_installed_line_renders(self):
+        self.write({})
+        self.quiet(cli.cmd_install_statuslines)
+        command = read_json(self.settings)['statusLine']['command']
+        payload = json.dumps({'rate_limits': {'seven_day': {'used_percentage': 12}}})
+        result = subprocess.run(command, shell=True, input=payload, capture_output=True, text=True,
+                                env=dict(os.environ), timeout=30)
+        self.assertEqual((result.returncode, result.stdout), (0, '5h ? · 7d 12%\n'))
+        self.assertEqual(read_json(os.path.join(self.tmp.name, 'state', 'claude.json'))['seven_day']['used_percentage'], 12)
+
+    def test_missing_settings_is_created_only_where_claude_is_installed(self):
+        self.assertIn('claude: status line set', self.quiet(cli.cmd_install_statuslines))
+        self.assertEqual(read_json(self.settings), {'statusLine': {'type': 'command', 'command': cli.claude_command()}})
+        self.assertEqual(os.stat(self.settings).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(self.settings + cli.BACKUP_SUFFIX))
+        self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertEqual(read_json(self.settings), {})
+        absent = os.path.join(self.tmp.name, 'no-claude')
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': absent}), \
+                mock.patch.object(cli.shutil, 'which', return_value=None):
+            self.assertIn('claude: not installed; skipped', self.quiet(cli.cmd_install_statuslines))
+        self.assertFalse(os.path.exists(absent))
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': absent}), \
+                mock.patch.object(cli.shutil, 'which', return_value='/usr/bin/claude'):
+            self.assertIn('claude: status line set', self.quiet(cli.cmd_install_statuslines))
+        self.assertEqual(os.stat(absent).st_mode & 0o777, 0o700)
+
+    def test_unreadable_or_dangling_settings_are_skipped(self):
+        for name, make in (('not an object', lambda: self.write([1])),
+                           ('not json', lambda: Path(self.settings).write_text('{"unfinished": ', encoding='utf-8')),
+                           ('dangling link', lambda: os.symlink(os.path.join(self.tmp.name, 'gone.json'),
+                                                                self.settings))):
+            with self.subTest(name):
+                with suppress(FileNotFoundError):
+                    os.unlink(self.settings)
+                make()
+                before = os.readlink(self.settings) if os.path.islink(self.settings) else read(self.settings)
+                self.assertIn('claude: cannot read', self.quiet(cli.cmd_install_statuslines))
+                after = os.readlink(self.settings) if os.path.islink(self.settings) else read(self.settings)
+                self.assertEqual(after, before)
+                self.assertFalse(os.path.exists(os.path.join(self.tmp.name, 'gone.json')))
+                self.assertNotIn('claude', read_json(self.record) or {})
+
+    def test_other_commands_are_left_alone(self):
+        for command in ('bash ~/mine.sh', f'python3 -I {self.tmp.name}/mine/claude_statusline.py',
+                        f'python3 -I {cli.TEE} --none', f'python3 -I {cli.TEE} --script /x/sl.py'):
+            with self.subTest(command=command):
+                self.write({'statusLine': {'type': 'command', 'command': command}})
+                out = self.quiet(cli.cmd_install_statuslines)
+                self.assertIn('left alone', out)
+                if 'claude_tee.py' in command:
+                    self.assertIn('uninstall-claude-hook', out)
+                self.assertEqual(read_json(self.settings)['statusLine']['command'], command)
+                self.assertIn('claude: nothing to restore', self.quiet(cli.cmd_uninstall_statuslines))
+                self.assertEqual(read_json(self.settings)['statusLine']['command'], command)
+        self.assertFalse(os.path.exists(self.settings + cli.BACKUP_SUFFIX))
+
+    def test_changed_since_install_is_left_alone(self):
+        self.write({})
+        self.quiet(cli.cmd_install_statuslines)
+        mine = {'type': 'command', 'command': 'bash ~/mine.sh'}
+        self.write({'statusLine': mine})
+        self.assertIn('claude: statusLine changed since install; left alone',
+                      self.quiet(cli.cmd_uninstall_statuslines))
+        self.assertEqual(read_json(self.settings), {'statusLine': mine})
+        self.assertIn('claude', read_json(self.record))
+
+    def test_moved_checkout_is_repointed_and_persisted(self):
+        original = {'model': 'x'}
+        self.write(original)
+        old = os.path.join(self.tmp.name, 'old checkout', 'claude_statusline.py')
+        with mock.patch.object(cli, 'CLAUDE_STATUSLINE', old):
+            self.quiet(cli.cmd_install_statuslines)
+            old_command = cli.claude_command()
+        self.assertEqual(read_json(self.settings)['statusLine']['command'], old_command)
+        changed = dict(read_json(self.settings), model='changed since install')
+        self.write(changed)
+        self.assertIn('claude: status line updated to this checkout', self.quiet(cli.cmd_install_statuslines))
+        self.assertEqual(read_json(self.settings)['statusLine']['command'], cli.claude_command())
+        self.assertEqual(read_json(self.settings + cli.REPOINT_BACKUP_SUFFIX), changed)
+        # The nested record must reach the disk, not only the in-memory copy.
+        entry = read_json(self.record)['claude'][os.path.realpath(self.settings)]
+        self.assertEqual(entry, {'original_statusLine': None, 'installed_command': cli.claude_command()})
+        self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertEqual(read_json(self.settings), {'model': 'changed since install'})
+        self.assertFalse(os.path.exists(self.record))
+
+    def test_install_and_repoint_recover_from_write_failures(self):
+        original = {'statusLine': {'type': 'command', 'command': '', 'padding': 2}}
+        self.write(original)
+        key = os.path.realpath(self.settings)
+        write = cli.write_json
+
+        def fail_record(path, data, **kwargs):
+            if path == self.record and 'pending_command' not in data['claude'][key]:
+                raise OSError('record write denied')
+            write(path, data, **kwargs)
+
+        def failed_install():
+            with mock.patch.object(cli, 'write_json', side_effect=fail_record), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(cli.cmd_install_statuslines(None), 1)
+            self.assertIn('record write denied', err.getvalue())
+
+        failed_install()
+        self.assertEqual(read_json(self.settings), original)
+        self.assertFalse(os.path.exists(self.record))
+        with mock.patch.object(cli, 'write_settings', side_effect=OSError('settings denied')):
+            self.assertIn('settings denied', self.quiet(cli.cmd_install_statuslines))
+        self.assertFalse(os.path.exists(self.record))
+
+        other = {'claude': {'/other/settings.json': {'original_statusLine': None, 'installed_command': 'other'}}}
+        self.write(other, self.record)
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                with mock.patch.object(cli, 'CLAUDE_STATUSLINE', '/old/claude_statusline.py'):
+                    self.quiet(cli.cmd_install_statuslines)
+                    old = cli.claude_command()
+                before = read_json(self.record)
+                with mock.patch.object(cli, 'write_settings', side_effect=OSError('settings denied')):
+                    self.assertIn('settings denied', self.quiet(cli.cmd_install_statuslines))
+                self.assertEqual(read_json(self.record), before)
+                self.assertEqual(read_json(self.settings)['statusLine']['command'], old)
+                failed_install()
+                self.assertEqual(read_json(self.settings)['statusLine']['command'], cli.claude_command())
+                self.assertEqual(read_json(self.record)['claude'][key], {
+                    'original_statusLine': original['statusLine'], 'installed_command': old,
+                    'pending_command': cli.claude_command()})
+                if retry:
+                    self.quiet(cli.cmd_install_statuslines)
+                    self.assertEqual(read_json(self.record)['claude'][key], {
+                        'original_statusLine': original['statusLine'], 'installed_command': cli.claude_command()})
+                self.quiet(cli.cmd_uninstall_statuslines)
+                self.assertEqual(read_json(self.settings), original)
+                self.assertEqual(read_json(self.record), other)
+
+    def test_concurrent_profiles_serialize_settings_and_records(self):
+        other = os.path.join(self.tmp.name, 'other')
+        os.mkdir(other)
+        other_settings = os.path.join(other, 'settings.json')
+        self.write({'model': 'a'})
+        self.write({'model': 'b'}, other_settings)
+        # Stop one process inside the update. The other must encounter contention
+        # before the parent lets the first one finish.
+        worker = """
+import fcntl, sys
+sys.path.insert(0, sys.argv[1])
+from ai_usages import __main__ as cli
+if sys.argv[2] == 'first':
+    write = cli.write_settings
+    def pause(path, settings):
+        print('writing', flush=True)
+        input()
+        write(path, settings)
+    cli.write_settings = pause
+else:
+    flock = fcntl.flock
+    def check(lock, operation):
+        try:
+            flock(lock, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('waiting', flush=True)
+            flock(lock, operation)
+    fcntl.flock = check
+sys.exit(cli.main([sys.argv[3]]))
+"""
+
+        def start(profile, role, action, signal):
+            proc = subprocess.Popen([sys.executable, '-IB', '-c', worker, os.path.join(ROOT, 'src'), role, action],
+                                    env=dict(os.environ, CLAUDE_CONFIG_DIR=profile), stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, text=True)
+            self.addCleanup(proc.communicate, timeout=10)
+            self.addCleanup(proc.kill)
+            self.assertTrue(select.select([proc.stdout], [], [], 30)[0], role)
+            self.assertEqual(proc.stdout.readline().strip(), signal)
+            return proc
+
+        for action in ('install-statuslines', 'uninstall-statuslines'):
+            first = start(self.config, 'first', action, 'writing')
+            second = start(other, 'second', action, 'waiting')
+            first.communicate('\n', timeout=30)
+            second.communicate(timeout=30)
+            self.assertEqual((first.returncode, second.returncode), (0, 0))
+            if action == 'install-statuslines':
+                self.assertEqual(set(read_json(self.record)['claude']),
+                                 {os.path.realpath(self.settings), os.path.realpath(other_settings)})
+        self.assertEqual(read_json(self.settings), {'model': 'a'})
+        self.assertEqual(read_json(other_settings), {'model': 'b'})
+        self.assertFalse(os.path.exists(self.record))
+
+    def test_profiles_keep_separate_records(self):
+        other = os.path.join(self.tmp.name, 'claude-work')
+        os.makedirs(other)
+        other_settings = os.path.join(other, 'settings.json')
+        self.write({'model': 'a'})
+        self.write({'model': 'b'}, other_settings)
+        self.quiet(cli.cmd_install_statuslines)
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': other}):
+            self.quiet(cli.cmd_install_statuslines)
+        self.assertEqual(sorted(read_json(self.record)['claude']),
+                         sorted([os.path.realpath(self.settings), os.path.realpath(other_settings)]))
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': other}):
+            self.assertIn('restored', self.quiet(cli.cmd_uninstall_statuslines))
+        self.assertEqual(read_json(other_settings), {'model': 'b'})
+        self.assertEqual(list(read_json(self.record)['claude']), [os.path.realpath(self.settings)])
+        self.assertEqual(read_json(self.settings)['statusLine']['command'], cli.claude_command())
+        self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertEqual(read_json(self.settings), {'model': 'a'})
+        self.assertFalse(os.path.exists(self.record))
+
+    def test_symlinked_settings_stay_a_link(self):
+        target = os.path.join(self.tmp.name, 'dotfiles', 'claude.json')
+        os.makedirs(os.path.dirname(target))
+        self.write({'model': 'x'}, target)
+        os.symlink(target, self.settings)
+        self.quiet(cli.cmd_install_statuslines)
+        self.assertEqual(os.readlink(self.settings), target)
+        self.assertEqual(read_json(target)['statusLine']['command'], cli.claude_command())
+        self.assertIn(os.path.realpath(target), read_json(self.record)['claude'])
+        self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertEqual(os.readlink(self.settings), target)
+        self.assertEqual(read_json(target), {'model': 'x'})
+
+    def test_claude_failure_keeps_the_agy_and_codex_steps(self):
+        agy = os.path.join(self.tmp.name, '.gemini/antigravity-cli/settings.json')
+        os.makedirs(os.path.dirname(agy))
+        self.write({'model': 'x'}, agy)
+        codex = os.path.join(self.tmp.name, '.codex', 'config.toml')
+        os.makedirs(os.path.dirname(codex))
+        with open(codex, 'w') as handle:
+            handle.write(CODEX_TOML)
+        self.write({'model': 'c'})
+        real = cli.write_settings
+
+        def deny_claude(path, settings):
+            if path == self.settings:
+                raise PermissionError('read-only')
+            return real(path, settings)
+
+        with mock.patch.object(cli, 'write_settings', side_effect=deny_claude):
+            out = self.quiet(cli.cmd_install_statuslines)
+        self.assertIn('claude: read-only; skipped', out)
+        self.assertEqual(read_json(self.settings), {'model': 'c'})
+        self.assertEqual(sorted(read_json(self.record)), ['agy', 'codex'])
+        self.quiet(cli.cmd_install_statuslines)
+        with mock.patch.object(cli, 'write_settings', side_effect=deny_claude):
+            out = self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertIn('claude: read-only; left alone', out)
+        self.assertEqual(sorted(read_json(self.record)), ['claude'])
+        self.assertEqual(read_json(agy), {'model': 'x'})
+        self.assertNotIn('"context-used"', read(codex))
+        self.quiet(cli.cmd_uninstall_statuslines)
+        self.assertEqual(read_json(self.settings), {'model': 'c'})
+        self.assertFalse(os.path.exists(self.record))
+
+    def test_hook_and_statusline_installer_order_after_move(self):
+        hook = os.path.join(self.tmp.name, 'state', 'claude-hook.json')
+        old = os.path.join(self.tmp.name, 'old', 'claude_statusline.py')
+        for hook_first in (True, False):
+            with self.subTest(hook_first=hook_first):
+                self.write({'model': 'x'})
+                with mock.patch.object(cli, 'CLAUDE_STATUSLINE', old):
+                    self.quiet(cli.cmd_install_statuslines)
+                if hook_first:
+                    before = read(self.settings)
+                    self.assertIn('install-statuslines', self.quiet(cli.cmd_install_hook))
+                    self.assertEqual(read(self.settings), before)
+                self.quiet(cli.cmd_install_statuslines)
+                if not hook_first:
+                    self.quiet(cli.cmd_install_hook)
+                self.assertFalse(os.path.exists(hook))
+                command = read_json(self.settings)['statusLine']['command']
+                self.assertEqual(command, cli.claude_command())
+                self.assertEqual(subprocess.check_output(command, shell=True, input='{}', text=True, timeout=30),
+                                 'usage ?\n')
+                self.quiet(cli.cmd_uninstall_statuslines)
+                self.assertEqual(read_json(self.settings), {'model': 'x'})
+
+        # The same filename without a matching record belongs to the user.
+        custom = {'statusLine': {'type': 'command', 'command': f'python3 -I {old}'}}
+        self.write(custom)
+        self.quiet(cli.cmd_install_hook)
+        self.assertIn('claude_tee.py', read_json(self.settings)['statusLine']['command'])
+        self.quiet(cli.cmd_uninstall_hook)
+        self.assertEqual(read_json(self.settings), custom)
+
+    def test_hook_does_not_wrap_the_bundled_line(self):
+        self.write({})
+        self.quiet(cli.cmd_install_statuslines)
+        before = read(self.settings)
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.cmd_install_hook(None), 0)
+        self.assertIn('already saves usage', out.getvalue())
+        self.assertEqual(read(self.settings), before)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, 'state', 'claude-hook.json')))
 
 
 if __name__ == '__main__':
