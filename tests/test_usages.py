@@ -61,8 +61,10 @@ class TempState(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
 
-# Optional: a real statusline script to compare byte for byte with its wrapped output.
-STATUSLINE = os.environ.get('AI_USAGES_CLAUDE_STATUSLINE', '')
+# A real statusline script to compare byte for byte with its wrapped output: the bundled one,
+# unless AI_USAGES_CLAUDE_STATUSLINE names another.
+STATUSLINE = os.environ.get('AI_USAGES_CLAUDE_STATUSLINE') or os.path.join(ROOT, 'src', 'ai_usages',
+                                                                             'claude_statusline.py')
 
 
 class ClaudeTeeTest(TempState):
@@ -171,7 +173,6 @@ class ClaudeTeeTest(TempState):
         cache = read_json(os.path.join(self.state, 'claude.json'))
         self.assertEqual([cache[name]['used_percentage'] for name in claude_tee.WINDOWS], [30, 40])
 
-    @unittest.skipUnless(os.path.isfile(STATUSLINE), 'set AI_USAGES_CLAUDE_STATUSLINE to a statusline script')
     def test_output_identical_to_original_statusline(self):
         for stdin in (self.session(), self.session(limits=False), 'not json'):
             direct = subprocess.run([sys.executable, '-I', self.STATUSLINE], input=stdin,

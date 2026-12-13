@@ -41,7 +41,8 @@ ln -s ~/termux-ai-usages/ai-usages ~/.local/bin/ai-usages
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && . ~/.bashrc
 
 ai-usages status                # print once
-ai-usages install-claude-hook   # optional: also read Claude's statusLine (see below)
+ai-usages install-statuslines   # optional: matching status lines for Claude, agy and Codex (see below)
+ai-usages install-claude-hook   # optional, instead for Claude: keep your own status line, save its usage
 ai-usages start                 # background loop; the log is in ~/.local/state/ai-usages/run.log
 ai-usages stop
 ```
@@ -73,7 +74,7 @@ status, and foreground errors in `$PREFIX/var/log/sv/ai-usages/current`.
 In a Termux shell with the service supervisor running, prepare a disabled
 service. Adjust the checkout path, the absolute state path, and the CLI paths
 in `run` to match your setup. Add any custom provider config paths and poll
-options there too. The Claude hook and the agy status line read
+options there too. The Claude and agy status lines and the Claude hook read
 `AI_USAGES_STATE` from their own environment, so if you change the state path,
 set the same absolute path there too (see [Configuration](#configuration)).
 
@@ -261,6 +262,7 @@ them.
 - **Runs:** the four CLIs (from the state directory, never your project
   directory), `termux-notification`, and, through the Claude hook, your
   original status line command, through the shell exactly as Claude Code would.
+  The bundled status lines are run by Claude Code and agy themselves.
 - The ongoing notification can be visible on the lock screen. Hide it in
   Android's notification settings for Termux:API if that matters to you.
 
@@ -268,13 +270,16 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Claude Code statusLine hook
 
-`install-claude-hook` wraps Claude Code's `statusLine` command so each redraw
-also saves the plan usage it receives. The status line output stays exactly
-the same. `uninstall-claude-hook` restores the original setting only while the
-recorded command is still installed in that settings file. If
-`~/.claude/settings.json` does not exist yet, it is created. Any tool that
-later rewrites `statusLine` replaces the wrapper; run `install-claude-hook`
-again. Without the hook, Claude usage still comes from `claude -p /usage`.
+For a status line of your own: the bundled Claude status line (see
+[Matching status lines](#matching-status-lines)) already saves the usage, and
+the hook leaves it unwrapped. `install-claude-hook` wraps Claude Code's
+`statusLine` command so each redraw also saves the plan usage it receives.
+The status line output stays exactly the same. `uninstall-claude-hook`
+restores the original setting only while the recorded command is still
+installed in that settings file. If `~/.claude/settings.json` does not exist
+yet, it is created. Any tool that later rewrites `statusLine` replaces the
+wrapper; run `install-claude-hook` again. Without the hook or the bundled
+status line, Claude usage still comes from `claude -p /usage`.
 
 ## Matching status lines
 
@@ -283,6 +288,18 @@ ai-usages install-statuslines     # backups: *.bak-ai-usages
 ai-usages uninstall-statuslines
 ```
 
+- **Claude Code:** sets `statusLine` in `~/.claude/settings.json` (or
+  `$CLAUDE_CONFIG_DIR/settings.json`) to `claude_statusline.py`:
+  `dir · 5h 34% · 7d 61% ↻3d · ctx 42%`. The directory is the project name and
+  the path below it, usage is percent used, a window's reset countdown shows
+  from 50% (yellow, red from 80%), and `usage ?` means the server has not
+  reported usage yet, never 0%. Each redraw also saves the usage, as the hook
+  does, so it needs no `install-claude-hook`. An existing status line,
+  including one wrapped by the hook, is left alone: to switch from the hook,
+  run `uninstall-claude-hook`, remove or empty your `statusLine`, then
+  `install-statuslines`. Each settings profile is recorded separately. If
+  the settings file does not exist yet, it is created when Claude Code is
+  installed.
 - **agy:** sets `statusLine` in `~/.gemini/antigravity-cli/settings.json` to
   `agy_statusline.py`, which prints Claude's format from agy's `quota` input:
   `dir · 5h 34% · 7d 61% ↻3d · ctx 42%` (Gemini buckets only, percent used,
@@ -352,7 +369,9 @@ python3 -B -m unittest discover -s tests
 ```
 
 One test compares the wrapped Claude statusLine byte for byte with a real
-statusline script; it runs when `AI_USAGES_CLAUDE_STATUSLINE` names one.
+statusline script, and another checks that agy's line matches Claude's. Both
+use the bundled `claude_statusline.py`, or the script that
+`AI_USAGES_CLAUDE_STATUSLINE` names.
 
 ## License
 
