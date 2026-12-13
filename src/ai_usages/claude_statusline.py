@@ -19,6 +19,7 @@ claude_tee.py is loaded by its path.
 """
 import importlib.util
 import json
+import math
 import os
 import sys
 import time
@@ -33,7 +34,12 @@ def obj(value):
 
 
 def known(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # integer too large to convert to float
+        return False
 
 
 def level(value):

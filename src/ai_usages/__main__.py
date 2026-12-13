@@ -475,12 +475,19 @@ def read_restore_records(path):
 
 
 @contextmanager
+def settings_lock(state):
+    """The hook and status line installers both edit Claude settings."""
+    with open(os.path.join(state, 'claude-hook.lock'), 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
 def claude_records():
     """Serialize settings and ownership updates across Claude profiles."""
     state = state_dir()
     path = os.path.join(state, 'claude-hook.json')
-    with open(os.path.join(state, 'claude-hook.lock'), 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with settings_lock(state):
         records = read_restore_records(path)
         if 'original_statusLine' in records:
             records = {'legacy': records}
@@ -604,6 +611,12 @@ def install_claude_hook(record_path, records, *, adopt):
         print('the bundled Claude status line already saves usage; nothing to wrap')
         return 0
 
+    # A moved checkout still owns its old command. Leave it visible to install-statuslines.
+    statuslines = read_json(os.path.join(os.path.dirname(record_path), 'statuslines.json'))
+    if isinstance(statuslines, dict) and owned_claude_command(claude_entry(claude_entries(statuslines), key), command):
+        print('the bundled Claude status line already saves usage; run install-statuslines to update its path')
+        return 0
+
     if isinstance(command, str) and 'claude_tee.py' in command:
         if TEE in arguments(command):
             print('already installed')
@@ -700,18 +713,15 @@ def claude_entry(entries, key):
     return None
 
 
-def set_claude_entry(record, entries, key, entry):
-    """Store a new mapping (never edit the old one in place), dropping 'claude' when empty."""
-    entries = {name: value for name, value in entries.items() if name != key}
-    if entry is not None:
-        entries[key] = entry
-    if entries:
-        record['claude'] = entries
+def write_statusline_records(path, record):
+    if record:
+        write_json(path, record)
     else:
-        record.pop('claude', None)
+        with suppress(FileNotFoundError):
+            os.unlink(path)
 
 
-def install_claude(record):
+def install_claude(record_path, record):
     path = claude_settings()
     key = os.path.realpath(path)
     fresh = not os.path.lexists(path)  # a dangling symlink is not fresh: read_json skips it below
@@ -727,36 +737,53 @@ def install_claude(record):
     command = status_command(current)
     entries = claude_entries(record)
     saved = claude_entry(entries, key)
-    if command == claude_command():
+    target = claude_command()
+    owned = owned_claude_command(saved, command)
+    original = saved['original_statusLine'] if owned else current
+    final = {'original_statusLine': original, 'installed_command': target}
+
+    def persist(entry):
+        updated = dict(record, claude={**entries, key: entry})
+        write_statusline_records(record_path, updated)
+        return updated
+
+    if command == target:
+        if owned and 'pending_command' in saved:
+            record.update(persist(final))
         return 'claude: already installed'
-    # Re-point only the exact command this installer wrote (from a moved or deleted checkout):
-    # a copy of claude_statusline.py elsewhere runs the same way and is the user's.
-    if saved is not None and command == saved['installed_command']:
-        settings['statusLine'] = dict(current, command=claude_command())
-        try:
-            backup_settings(path, REPOINT_BACKUP_SUFFIX)
-            write_settings(path, settings)
-        except OSError as error:
-            return f'claude: {error}; skipped'
-        set_claude_entry(record, entries, key, dict(saved, installed_command=claude_command()))
-        return f'claude: status line updated to this checkout (backup {REPOINT_BACKUP_SUFFIX})'
-    if isinstance(command, str) and 'claude_tee.py' in command:
-        return ('claude: statusLine runs the install-claude-hook wrapper; left alone '
-                '(run uninstall-claude-hook first to use the bundled line instead)')
-    if isinstance(command, str) and command.strip():
+    if not owned and isinstance(command, str) and command.strip():
+        if 'claude_tee.py' in command:
+            return ('claude: statusLine runs the install-claude-hook wrapper; left alone '
+                    '(run uninstall-claude-hook first to use the bundled line instead)')
         return f'claude: has its own statusLine command ({command}); left alone'
-    new = dict(current) if isinstance(current, dict) else {}
-    new.update({'type': 'command', 'command': claude_command()})
-    settings['statusLine'] = new
+
     try:
         if fresh:
             os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         else:
-            backup_settings(path)
-        write_settings(path, settings)
+            backup_settings(path, REPOINT_BACKUP_SUFFIX if owned else BACKUP_SUFFIX)
     except OSError as error:
         return f'claude: {error}; skipped'
-    set_claude_entry(record, entries, key, {'original_statusLine': current, 'installed_command': claude_command()})
+
+    # Persist ownership first. During a repoint either exact command can be live
+    # after an interruption, so retain both until the settings write succeeds.
+    if owned:
+        settings['statusLine'] = dict(current, command=target)
+        staged = dict(final, installed_command=command, pending_command=target)
+    else:
+        new = dict(current) if isinstance(current, dict) else {}
+        settings['statusLine'] = dict(new, type='command', command=target)
+        staged = final
+    updated = persist(staged)
+    try:
+        write_settings(path, settings)
+    except OSError as error:
+        write_statusline_records(record_path, record)
+        return f'claude: {error}; skipped'
+    if owned:
+        record.update(persist(final))
+        return f'claude: status line updated to this checkout (backup {REPOINT_BACKUP_SUFFIX})'
+    record.update(updated)
     return f'claude: status line set in {path}' + ('' if fresh else f' (backup {BACKUP_SUFFIX})')
 
 
@@ -770,7 +797,7 @@ def uninstall_claude(record):
     settings = read_json(path)
     if not isinstance(settings, dict):
         return f'claude: cannot read {path}; left alone'
-    if status_command(settings.get('statusLine')) != saved['installed_command']:
+    if not owned_claude_command(saved, status_command(settings.get('statusLine'))):
         return 'claude: statusLine changed since install; left alone'
     original = saved['original_statusLine']
     if original is None:
@@ -781,7 +808,9 @@ def uninstall_claude(record):
         write_settings(path, settings)
     except OSError as error:
         return f'claude: {error}; left alone'
-    set_claude_entry(record, entries, key, None)  # a stale record must not mark a later command as ours
+    del entries[key]
+    if not entries:
+        del record['claude']
     return 'claude: original statusLine restored'
 
 
@@ -921,38 +950,38 @@ def uninstall_codex(record):
     return 'codex: original status_line restored'
 
 
-def cmd_install_statuslines(args):
-    path = os.path.join(state_dir(), 'statuslines.json')
+def update_statuslines(*, install):
     try:
-        record = read_restore_records(path)
+        state = state_dir()
+        path = os.path.join(state, 'statuslines.json')
+        with settings_lock(state):
+            if install:
+                record = read_restore_records(path)
+                print(install_claude(path, record))  # persists its own intermediate and final records
+                steps = (install_agy, install_codex)
+            else:
+                record = read_json(path)
+                record = record if isinstance(record, dict) else {}
+                steps = (uninstall_claude, uninstall_agy, uninstall_codex)
+            for step in steps:
+                before = copy.deepcopy(record)
+                try:
+                    print(step(record))
+                finally:  # persist each change even if a later provider fails
+                    if record != before:
+                        write_statusline_records(path, record)
     except (OSError, ValueError) as error:
         print(f'status lines: {error}', file=sys.stderr)
         return 1
-    for step in (install_claude, install_agy, install_codex):
-        before = copy.deepcopy(record)  # steps may change nested records
-        try:
-            print(step(record))
-        finally:
-            if record != before:
-                write_json(path, record)  # a later failure must keep this step's restore record
     return 0
+
+
+def cmd_install_statuslines(args):
+    return update_statuslines(install=True)
 
 
 def cmd_uninstall_statuslines(args):
-    path = os.path.join(state_dir(), 'statuslines.json')
-    record = read_json(path)
-    record = record if isinstance(record, dict) else {}
-    for step in (uninstall_claude, uninstall_agy, uninstall_codex):
-        before = copy.deepcopy(record)  # steps may change nested records
-        try:
-            print(step(record))
-        finally:  # after each step that changed it, so a later failure keeps this one's removal
-            if record != before and record:
-                write_json(path, record)
-            elif record != before:
-                with suppress(FileNotFoundError):
-                    os.unlink(path)
-    return 0
+    return update_statuslines(install=False)
 
 
 def seconds(minimum):

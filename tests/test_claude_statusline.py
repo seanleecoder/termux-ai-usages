@@ -128,6 +128,27 @@ class Process(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(plain(out), 'repo · 5h 70% ↻1h30m · 7d ?')
 
+    def test_invalid_numbers_do_not_hide_usage_or_enter_the_cache(self):
+        for number in ('1e309', '-1e309', 'NaN', '1' + '0' * 400):
+            with self.subTest(number=number):
+                payload = ('{"rate_limits":{"five_hour":{"used_percentage":70,"resets_at":%s},'
+                           '"seven_day":{"used_percentage":%s}}}' % (number, number))
+                code, out = self.run_script(payload)
+                self.assertEqual((code, plain(out)), (0, '5h 70% · 7d ?'))
+                saved = self.saved()
+                self.assertEqual(saved['five_hour']['used_percentage'], 70)
+                self.assertNotIn('resets_at', saved['five_hour'])
+                self.assertNotIn('seven_day', saved)
+                json.dumps(saved, allow_nan=False)
+
+        reset = int(time.time()) + 3630
+        code, out = self.run_script(json.dumps({
+            'rate_limits': {'five_hour': {'used_percentage': 71, 'resets_at': reset}}}))
+        self.assertEqual((code, plain(out)), (0, '5h 71% ↻1h00m · 7d ?'))
+        self.run_script('{"rate_limits":{"five_hour":{"used_percentage":72,"resets_at":1e309}}}')
+        self.assertEqual(self.saved()['five_hour']['resets_at'], reset)
+        self.assertEqual(self.saved()['five_hour']['used_percentage'], 72)
+
     def test_bad_input_never_fails_the_session(self):
         for stdin in ('', 'not json', '[1, 2]', b'\xff\xfe not utf-8'):
             code, out = self.run_script(stdin)

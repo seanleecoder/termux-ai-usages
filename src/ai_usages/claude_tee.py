@@ -20,6 +20,7 @@ Standalone on purpose: `python3 -I` leaves this directory off sys.path.
 import fcntl
 import io
 import json
+import math
 import os
 import runpy
 import subprocess
@@ -33,7 +34,12 @@ CACHE_LOCK_TIMEOUT = 0.1
 
 
 def known(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # integer too large to convert to float
+        return False
 
 
 def capture(data, now):
@@ -145,7 +151,7 @@ def save_locked(path, record):
     fd, tmp = tempfile.mkstemp(prefix='.tmp-claude-', dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            json.dump(record, handle)
+            json.dump(record, handle, allow_nan=False)
         os.replace(tmp, path)
     except BaseException:
         try:

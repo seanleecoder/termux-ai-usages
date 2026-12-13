@@ -324,8 +324,13 @@ which Claude profile it belongs to, select that profile with
 `CLAUDE_CONFIG_DIR` as usual and run `ai-usages install-claude-hook --adopt-legacy`.
 This binds the old restore record after checking the exact hook command.
 
-After moving, run both installers from the new checkout to repoint recorded
-hooks. If you already moved and the old command cannot be verified, keep a
+After moving, run `install-statuslines` from the new checkout to update the
+bundled Claude and agy status lines. If you use the Claude hook, run
+`install-claude-hook` to update it. You can run these in either order. The
+hook installer leaves a recorded bundled Claude line alone so
+`install-statuslines` can update its path.
+
+If you already moved and the old command cannot be verified, keep a
 copy of the current settings file. Restore only its `statusLine` field from a
 backup you can verify belongs to that file, or from the original status line
 value in a restore record you can verify belongs to that profile. If the
