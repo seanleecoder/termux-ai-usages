@@ -3,16 +3,18 @@
 
 Run it from the login shell where claude, codex, agy and grok work. launchd does not
 inherit that shell's PATH, and a CLI whose directory is missing from the plist's PATH
-silently disappears from the menu bar. Re-render after moving a CLI (a Node, nvm or
-bun upgrade, say) and reload the agent.
+silently disappears from the menu bar. Re-render and reload after changing PATH,
+CODEX_HOME or CLAUDE_CONFIG_DIR. Relative profiles use the current directory.
 
-    python3 -I -B macos/render-launchagent.py > ~/Library/LaunchAgents/io.github.seanleecoder.ai-usages.plist
+    python3 -I -B macos/render-launchagent.py | plutil -lint -
 
 Only the plist goes to stdout; errors go to stderr.
 """
 import argparse
 import os
 import plistlib
+import shutil
+import subprocess
 import sys
 
 CHECKOUT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -43,30 +45,54 @@ def substitute(value, values):
     return value
 
 
-def render(python, home, path):
+def render(python, home, path, profiles):
     with open(TEMPLATE, 'rb') as handle:
         template = plistlib.load(handle)
     values = {'__PYTHON__': python, '__CHECKOUT__': CHECKOUT, '__HOME__': home, '__PATH__': launchd_path(path)}
-    return plistlib.dumps(substitute(template, values))
+    job = substitute(template, values)
+    job['EnvironmentVariables'].update(profiles)
+    return plistlib.dumps(job)
+
+
+def qualifies(python):
+    """Check the interpreter launchd will execute, keeping its stable symlink."""
+    probe = 'import sys; print("supported" if sys.version_info >= (3, 11) else "old")'
+    try:
+        result = subprocess.run([python, '-I', '-B', '-c', probe], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == b'supported'
+
+
+def select_python(override):
+    if override is not None:
+        path = override if os.sep in override else shutil.which(override)
+        if path:
+            path = os.path.join(os.getcwd(), path)
+            if qualifies(path):
+                return path
+        return None
+    return next((p for p in (*STABLE_PYTHONS, sys.executable) if p and qualifies(p)), None)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--python',
-                        help='Python 3.11+ interpreter that runs the daemon '
-                             '(default: Homebrew python3 if installed, else this one)')
+                        help='require this Python 3.11+ path or command on PATH, without fallback '
+                             '(default: try Homebrew interpreters, then this interpreter)')
     args = parser.parse_args(argv)
-    if args.python:
-        python = os.path.abspath(args.python)
-    else:
-        python = next((p for p in STABLE_PYTHONS if os.access(p, os.X_OK)), None)
-        if python is None:
-            python = sys.executable
-            if sys.version_info < (3, 11):
-                sys.stderr.write(f'{python} is Python {sys.version.split()[0]}; ai-usages needs 3.11+. '
-                                 'Pass --python with a newer interpreter\n')
-                return 1
-    sys.stdout.buffer.write(render(python, os.path.expanduser('~'), os.environ.get('PATH', '')))
+    python = select_python(args.python)
+    if python is None:
+        if args.python is not None:
+            sys.stderr.write(f'Cannot run {args.python!r} as Python 3.11+\n')
+        else:
+            sys.stderr.write('No working Python 3.11+ found. Specify one with --python.\n')
+        return 1
+    # launchd changes directory before starting the daemon. Keep the shell's profile paths.
+    profiles = {key: os.path.join(os.getcwd(), os.environ[key])
+                for key in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR') if os.environ.get(key)}
+    sys.stdout.buffer.write(render(python, os.path.expanduser('~'), os.environ.get('PATH', ''), profiles))
     return 0
 
 

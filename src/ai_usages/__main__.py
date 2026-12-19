@@ -130,10 +130,17 @@ def cmd_run(args):
         print(f'cannot open run.lock: {error}', file=sys.stderr)
         return 1
     with lock:
-        if not acquire_run_lock(state, lock):
+        outcome = acquire_run_lock(state, lock)
+        if outcome != 'acquired':
+            if launchd:
+                # SuccessfulExit=false retries an unfinished handoff, but leaves a confirmed owner alone.
+                if outcome == 'running':
+                    print('ai-usages is already running', file=sys.stderr)
+                    return 0
+                print('ai-usages is busy starting or stopping', file=sys.stderr)
+                return 1
             print('ai-usages is already running or busy starting or stopping', file=sys.stderr)
-            # Under launchd, a nonzero exit would make KeepAlive respawn this every ThrottleInterval.
-            return 0 if launchd else 1
+            return 1
         try:
             ready = notify.available()
         except ValueError as error:
@@ -278,15 +285,18 @@ LOCK_RETRY = 0.1
 
 
 def acquire_run_lock(state, handle):
+    """Return 'acquired', 'running' for a published owner, or 'busy' on timeout."""
     # A lock_held probe from start or stop holds the lifetime lock shared for an instant.
     deadline = time.monotonic() + 1
     while True:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
+            return 'acquired'
         except BlockingIOError:
-            if running_pid(state) is not None or time.monotonic() >= deadline:
-                return False
+            if running_pid(state) is not None:
+                return 'running'
+            if time.monotonic() >= deadline:
+                return 'busy'
         time.sleep(LOCK_RETRY)
 
 
@@ -1041,8 +1051,8 @@ def main(argv=None):
                                '0 turns live reads off)')
         if name == 'run':
             loop.add_argument('--launchd', action='store_true',
-                              help='supervised by launchd: exit 0 when another instance holds the lock, '
-                                   'and rotate run.log like a started daemon')
+                              help='supervised by launchd: exit 0 for a confirmed running daemon, '
+                                   'exit 1 on lock timeout for retry, and rotate run.log')
         loop.set_defaults(func=func)
     sub.add_parser('stop').set_defaults(func=cmd_stop)
     install_hook = sub.add_parser('install-claude-hook')

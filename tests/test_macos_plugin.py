@@ -180,6 +180,56 @@ class MacosPluginTest(unittest.TestCase):
                          [os.path.abspath(sys.executable), '-I', '-B', os.path.join(ROOT, 'ai-usages')])
         self.assertNotIn('__', plistlib.dumps(rendered).decode())
 
+    def test_launchagent_profiles(self):
+        cwd = os.path.realpath(self.state)
+        profiles = {'CODEX_HOME': 'work profile/../__HOME__', 'CLAUDE_CONFIG_DIR': os.path.join(cwd, 'Claude Work')}
+        base_keys = {'PATH', 'AI_USAGES_STATE', 'AI_USAGES_NOTIFY'}
+        for overrides in (profiles, {'CODEX_HOME': ''}, {'CLAUDE_CONFIG_DIR': ''}):
+            with self.subTest(overrides=overrides):
+                result = subprocess.run([sys.executable, '-I', '-B', RENDER_PATH, '--python', sys.executable],
+                                        cwd=cwd, env=dict(overrides, HOME=cwd, PATH='/usr/bin', SECRET='hidden'),
+                                        capture_output=True, check=True)
+                env = plistlib.loads(result.stdout)['EnvironmentVariables']
+                expected = {k: os.path.join(cwd, v) for k, v in overrides.items() if v}
+                self.assertEqual(set(env), base_keys | set(expected))
+                with mock.patch.dict(os.environ, dict(env, HOME=cwd), clear=True):
+                    self.assertEqual(cli.Collector(cwd).codex.home, expected.get('CODEX_HOME', cwd + '/.codex'))
+                    base = expected.get('CLAUDE_CONFIG_DIR', cwd + '/.claude')
+                    self.assertEqual(cli.claude_settings(), os.path.join(base, 'settings.json'))
+
+    def test_launchagent_python_selection(self):
+        good = os.path.join(self.state, 'stable-python')
+        os.symlink(sys.executable, good)
+        old = os.path.join(self.state, 'old')
+        with open(old, 'w') as handle:
+            handle.write('#!/bin/sh\nexit 1\n')
+        os.chmod(old, 0o755)
+        for override in ('stable-python', old, 'missing', '', '/usr/bin/true'):
+            with self.subTest(override=override):
+                result = subprocess.run([sys.executable, '-I', '-B', RENDER_PATH, '--python', override],
+                                        env={'HOME': self.state, 'PATH': self.state}, capture_output=True)
+                if override == 'stable-python':
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(plistlib.loads(result.stdout)['ProgramArguments'][0], good)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, b'')
+                    self.assertIn(b'3.11', result.stderr)
+
+        spec = importlib.util.spec_from_file_location('renderer', RENDER_PATH)
+        renderer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(renderer)
+        for candidates, expected in (((old, good), good), ((old,), sys.executable)):
+            with self.subTest(candidates=candidates), mock.patch.object(renderer, 'STABLE_PYTHONS', candidates), \
+                    mock.patch.object(sys, 'stdout') as output:
+                self.assertEqual(renderer.main([]), 0)
+                data = output.buffer.write.call_args.args[0]
+                self.assertEqual(plistlib.loads(data)['ProgramArguments'][0], expected)
+        with mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('python', 10)), \
+                mock.patch.object(sys, 'stdout') as output, mock.patch.object(sys, 'stderr'):
+            self.assertNotEqual(renderer.main([]), 0)
+            output.buffer.write.assert_not_called()
+
     def test_entry_python_version_guard_rejects_below_3_11(self):
         code = (
             'import runpy, sys\n'

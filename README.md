@@ -406,23 +406,44 @@ mkdir -p ~/.config/swiftbar/plugins
 ln -s ~/src/termux-ai-usages/macos/ai-usages.15s.py ~/.config/swiftbar/plugins/ai-usages.15s.py
 ```
 
-Create the private state directory, render the LaunchAgent plist, and load it.
-Run the renderer **from the login shell where `claude`, `codex`, `agy` and `grok`
-work**: `launchd` does not inherit your shell's PATH, so the renderer copies it into
-the plist along with absolute paths for Python, the checkout and your home folder.
+Run the renderer **from the login shell where your CLIs work**. The LaunchAgent
+uses the absolute directories on your shell's `PATH` plus common install locations.
+A CLI outside that search path may disappear from the menu. The renderer also
+copies nonempty `CODEX_HOME` and `CLAUDE_CONFIG_DIR` settings so the daemon uses
+the same accounts as your shell. Relative profile paths start at the directory
+where you run the renderer.
+
+The renderer tries the Apple Silicon and Intel Homebrew Python paths in order,
+then the interpreter running the renderer. It checks for Python 3.11+ before
+writing the plist. To require a specific interpreter, pass `--python` followed
+by its path or command name. If that check fails, the renderer exits with an
+error and writes no plist.
+
+Use this block to install or reload the agent. It checks the new plist before
+replacing the existing file or unloading the running job.
 
 ```sh
-mkdir -m 700 -p ~/.local/state/ai-usages
-mkdir -p ~/Library/LaunchAgents
-/opt/homebrew/bin/python3 -I -B ~/src/termux-ai-usages/macos/render-launchagent.py \
-  > ~/Library/LaunchAgents/io.github.seanleecoder.ai-usages.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/io.github.seanleecoder.ai-usages.plist
+(
+  set -e
+  mkdir -m 700 -p "$HOME/.local/state/ai-usages"
+  mkdir -p "$HOME/Library/LaunchAgents"
+  label=io.github.seanleecoder.ai-usages
+  domain="gui/$(id -u)"
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+  tmp=$(mktemp "$plist.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  python3 -I -B "$HOME/src/termux-ai-usages/macos/render-launchagent.py" > "$tmp"
+  plutil -lint "$tmp"
+  mv "$tmp" "$plist"
+  if launchctl print "$domain/$label" >/dev/null 2>&1; then
+    launchctl bootout "$domain/$label"
+  fi
+  launchctl bootstrap "$domain" "$plist"
+)
 ```
 
-A CLI whose directory is not on that PATH (for example one under `~/.bun/bin` or an
-nvm Node version) is silently left out of the menu. After installing a CLI somewhere
-new or switching Node versions, render again, then `launchctl bootout` and
-`launchctl bootstrap` the agent.
+Run the block again after changing profiles or `PATH`, moving a CLI, or switching
+Node versions. Existing plists keep the settings from the last render.
 
 Manage the LaunchAgent with `launchctl`:
 
@@ -431,10 +452,11 @@ Manage the LaunchAgent with `launchctl`:
   `launchctl bootout "gui/$(id -u)/io.github.seanleecoder.ai-usages"`.
 - Restart under `launchd` after `ai-usages stop`:
   `launchctl kickstart -k "gui/$(id -u)/io.github.seanleecoder.ai-usages"`.
-  Do not run `ai-usages start` while the LaunchAgent is loaded. If you do, the
-  agent's `run --launchd` finds `run.lock` taken and exits 0, so `launchd` leaves it
-  stopped; after `ai-usages stop`, use the `kickstart` command above to hand
-  supervision back to `launchd`.
+  Do not run `ai-usages start` while the LaunchAgent is loaded. If another
+  daemon holds the lock and has published its PID, `run --launchd` exits 0
+  and stays stopped. After `ai-usages stop`, use the `kickstart` command above
+  to restore supervision. If the lock stays busy for one second without a
+  confirmed owner, the agent exits 1 so `launchd` can retry after 30 seconds.
 
 Notes for macOS:
 

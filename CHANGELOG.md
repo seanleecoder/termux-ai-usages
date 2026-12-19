@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The macOS LaunchAgent renderer now preserves `CODEX_HOME` and
+  `CLAUDE_CONFIG_DIR` and checks that the selected Python is 3.11 or newer.
+  Re-render and reload existing agents to pick up these settings.
+- `run --launchd` now lets launchd retry when the lock stays busy without
+  a published daemon PID. A confirmed running daemon still prevents retries.
+
 ## 0.3.0
 
 - `install-statuslines` now also sets a Claude Code status line,

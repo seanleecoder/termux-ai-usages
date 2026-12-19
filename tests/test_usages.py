@@ -1196,14 +1196,18 @@ class RunLoopTest(TempState):
         self.assertEqual(code, 1)
         self.assertIn('unknown AI_USAGES_NOTIFY', err.getvalue())
 
-    def test_launchd_run_exits_zero_when_lock_is_taken(self):
+    def test_launchd_lock_contention(self):
         with open(os.path.join(self.state, 'run.lock'), 'a') as lock, \
                 mock.patch.object(cli, 'run_locked') as loop, redirect_stderr(io.StringIO()) as err:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            supervised = cli.main(['run', '--launchd'])
-            plain = cli.main(['run'])
-        self.assertEqual((supervised, plain), (0, 1))
-        self.assertEqual(err.getvalue().count('already running'), 2)
+            with self.subTest(owner='unpublished'):
+                self.assertEqual(cli.main(['run', '--launchd']), 1)
+                self.assertEqual(err.getvalue().strip(), 'ai-usages is busy starting or stopping')
+                self.assertEqual(cli.main(['run']), 1)
+            with self.subTest(owner='published'), cli.publish_pid(self.state), redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(cli.main(['run', '--launchd']), 0)
+                self.assertEqual(log.getvalue().strip(), 'ai-usages is already running')
+                self.assertEqual(cli.main(['run']), 1)
         loop.assert_not_called()
 
     def test_cleanup_runs_when_remove_fails(self):
