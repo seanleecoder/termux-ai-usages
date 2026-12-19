@@ -1196,6 +1196,16 @@ class RunLoopTest(TempState):
         self.assertEqual(code, 1)
         self.assertIn('unknown AI_USAGES_NOTIFY', err.getvalue())
 
+    def test_launchd_run_exits_zero_when_lock_is_taken(self):
+        with open(os.path.join(self.state, 'run.lock'), 'a') as lock, \
+                mock.patch.object(cli, 'run_locked') as loop, redirect_stderr(io.StringIO()) as err:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            supervised = cli.main(['run', '--launchd'])
+            plain = cli.main(['run'])
+        self.assertEqual((supervised, plain), (0, 1))
+        self.assertEqual(err.getvalue().count('already running'), 2)
+        loop.assert_not_called()
+
     def test_cleanup_runs_when_remove_fails(self):
         with self.assertRaises(RuntimeError):
             self.run_loop(1, remove=RuntimeError('remove hung'))
@@ -1539,6 +1549,49 @@ sys.exit(cli.main())
         self.assertEqual(out.getvalue(), 'stopped\n')
         self.assertEqual(launched[0].wait(timeout=5), 0)
         self.assertFalse(cli.lock_held(self.state))
+
+    def test_launchd_run_rotates_log_at_startup_and_while_running(self):
+        log = os.path.join(self.state, 'run.log')
+        message = os.path.join(self.state, 'message')
+        with open(log, 'w') as handle:
+            handle.write('x' * (cli.LOG_LIMIT + 1))
+        with open(message, 'w') as handle:
+            handle.write('first error')
+        script = f"""import sys
+sys.path.insert(0, {os.path.join(ROOT, 'src')!r})
+from ai_usages import __main__ as cli
+cli.notify.available = lambda: True
+cli.notify.remove = lambda: None
+def tick(*args):
+    with open({message!r}) as handle:
+        raise RuntimeError(handle.read())
+cli.tick = tick
+sys.exit(cli.main(['run', '--launchd', '--interval', '1', '--poll-interval', '0']))
+"""
+        with open(log, 'a') as output:
+            child = subprocess.Popen([sys.executable, '-I', '-B', '-c', script], stdin=subprocess.DEVNULL,
+                                     stdout=output, stderr=output, env=dict(os.environ, AI_USAGES_STATE=self.state))
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+
+        def wait_for(text):
+            until = time.monotonic() + 10
+            while time.monotonic() < until and text not in read(log):
+                time.sleep(0.05)
+            self.assertTrue(text in read(log), f'{text!r} not in run.log, which ends {read(log)[-300:]!r}')
+
+        wait_for('RuntimeError: first error')
+        self.assertEqual(read(log + '.1'), 'x' * (cli.LOG_LIMIT + 1))  # rotated at startup
+        with open(log, 'a') as handle:
+            handle.write('y' * (cli.LOG_LIMIT + 1))
+        with open(message, 'w') as handle:
+            handle.write('second error')
+        wait_for('RuntimeError: second error')
+        archive = read(log + '.1')
+        self.assertIn('first error', archive)
+        self.assertTrue(archive.endswith('y' * (cli.LOG_LIMIT + 1)))  # rotated again before the new error
+        self.assertNotIn('second error', archive)
+        child.send_signal(signal.SIGTERM)
+        self.assertEqual(child.wait(timeout=10), 0)
 
     def test_start_releases_reservation_after_spawn_failure_or_early_child_exit(self):
         with mock.patch.object(notify, 'available', return_value=True), \

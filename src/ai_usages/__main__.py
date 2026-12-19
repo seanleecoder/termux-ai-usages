@@ -45,11 +45,14 @@ def cmd_status(args):
     return 0
 
 
-def tick(collector, state, last, force, refresh_command):
+def tick(collector, state, last, force, refresh_command, interval=None):
     """One update: collect, save the snapshot, post if the text changed. Returns what is shown."""
     now = time.time()
     providers = collector.collect(now, force=force)
-    write_json(os.path.join(state, 'snapshot.json'), {'generated_at': now, 'providers': providers})
+    # interval lets the menu bar plugin tell a long --interval from a wedged daemon.
+    write_json(os.path.join(state, 'snapshot.json'),
+               {'generated_at': now, 'interval': DEFAULT_INTERVAL if interval is None else interval,
+                'providers': providers})
     shown = notify.render(providers, now)
     if shown != last and notify.post(*shown, refresh_command=refresh_command):
         return shown
@@ -119,6 +122,7 @@ def open_run_lock(path, inherited):
 
 def cmd_run(args):
     inherited = os.environ.pop(RUN_LOCK_FD, None)
+    launchd = getattr(args, 'launchd', False)
     state = state_dir()
     try:
         lock = open_run_lock(os.path.join(state, 'run.lock'), inherited)
@@ -128,7 +132,8 @@ def cmd_run(args):
     with lock:
         if not acquire_run_lock(state, lock):
             print('ai-usages is already running or busy starting or stopping', file=sys.stderr)
-            return 1
+            # Under launchd, a nonzero exit would make KeepAlive respawn this every ThrottleInterval.
+            return 0 if launchd else 1
         try:
             ready = notify.available()
         except ValueError as error:
@@ -137,7 +142,9 @@ def cmd_run(args):
         if not ready:
             print(no_notification_message(), file=sys.stderr)
             return 1
-        return run_locked(args, state, daemon=inherited is not None)
+        if launchd:
+            rotate_daemon_log(state)  # launchd appends to run.log forever: cap it before starting
+        return run_locked(args, state, daemon=inherited is not None or launchd)
 
 
 def rotate_daemon_log(state):
@@ -202,7 +209,7 @@ def run_locked(args, state, *, daemon=False):
         try:
             while True:
                 try:
-                    last = tick(collector, state, last, force, refresh_command)
+                    last = tick(collector, state, last, force, refresh_command, interval)
                     last_error = None
                 except Exception:
                     error = traceback.format_exc()
@@ -1032,6 +1039,10 @@ def main(argv=None):
         loop.add_argument('--poll-interval', type=seconds(0),
                           help=f'seconds between live usage reads of each CLI (default {DEFAULT_POLL_INTERVAL}; '
                                '0 turns live reads off)')
+        if name == 'run':
+            loop.add_argument('--launchd', action='store_true',
+                              help='supervised by launchd: exit 0 when another instance holds the lock, '
+                                   'and rotate run.log like a started daemon')
         loop.set_defaults(func=func)
     sub.add_parser('stop').set_defaults(func=cmd_stop)
     install_hook = sub.add_parser('install-claude-hook')

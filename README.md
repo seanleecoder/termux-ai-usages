@@ -396,7 +396,8 @@ that is the GUI launcher, not the `grok` CLI (`grok usage --json`).
 ### 3. Menu bar display and `launchd` supervision
 
 Install SwiftBar and symlink `macos/ai-usages.15s.py` into SwiftBar's plugin
-folder (adjust its shebang to `/usr/local/bin/python3 -I` on Intel Macs):
+folder. The plugin finds a Python 3.11+ itself (Apple Silicon or Intel Homebrew,
+then `python3` on PATH); without one it shows "needs Python 3.11+" in the menu bar:
 
 ```sh
 brew install --cask swiftbar
@@ -405,17 +406,23 @@ mkdir -p ~/.config/swiftbar/plugins
 ln -s ~/src/termux-ai-usages/macos/ai-usages.15s.py ~/.config/swiftbar/plugins/ai-usages.15s.py
 ```
 
-Create the private state directory, render the LaunchAgent plist with concrete
-absolute paths (`launchd` does not expand `~` or `$HOME`), and load it:
+Create the private state directory, render the LaunchAgent plist, and load it.
+Run the renderer **from the login shell where `claude`, `codex`, `agy` and `grok`
+work**: `launchd` does not inherit your shell's PATH, so the renderer copies it into
+the plist along with absolute paths for Python, the checkout and your home folder.
 
 ```sh
 mkdir -m 700 -p ~/.local/state/ai-usages
 mkdir -p ~/Library/LaunchAgents
-# Copy macos/io.github.seanleecoder.ai-usages.plist.example to
-# ~/Library/LaunchAgents/io.github.seanleecoder.ai-usages.plist and replace
-# __PYTHON__, __CHECKOUT__, and __HOME__.
+/opt/homebrew/bin/python3 -I -B ~/src/termux-ai-usages/macos/render-launchagent.py \
+  > ~/Library/LaunchAgents/io.github.seanleecoder.ai-usages.plist
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/io.github.seanleecoder.ai-usages.plist
 ```
+
+A CLI whose directory is not on that PATH (for example one under `~/.bun/bin` or an
+nvm Node version) is silently left out of the menu. After installing a CLI somewhere
+new or switching Node versions, render again, then `launchctl bootout` and
+`launchctl bootstrap` the agent.
 
 Manage the LaunchAgent with `launchctl`:
 
@@ -424,16 +431,21 @@ Manage the LaunchAgent with `launchctl`:
   `launchctl bootout "gui/$(id -u)/io.github.seanleecoder.ai-usages"`.
 - Restart under `launchd` after `ai-usages stop`:
   `launchctl kickstart -k "gui/$(id -u)/io.github.seanleecoder.ai-usages"`.
-  Do not run `ai-usages start` while the LaunchAgent is loaded, or both will
-  contend for `run.lock`.
+  Do not run `ai-usages start` while the LaunchAgent is loaded. If you do, the
+  agent's `run --launchd` finds `run.lock` taken and exits 0, so `launchd` leaves it
+  stopped; after `ai-usages stop`, use the `kickstart` command above to hand
+  supervision back to `launchd`.
 
 Notes for macOS:
 
 - Clicking **Refresh** in the menu bar touches `<state>/refresh` to wake the
   daemon for a live poll. Live CLI polls take several seconds; the updated
   numbers appear on the next 15 s SwiftBar refresh.
-- Under `launchd`, `ai-usages run` does not self-rotate `run.log`; truncate
-  `~/.local/state/ai-usages/run.log` periodically if errors accumulate.
+- Under `launchd`, `ai-usages run --launchd` rotates `run.log` the way `start`
+  does: past 1 MiB it moves the log to `run.log.1` (one archive is kept), at
+  startup and before logging a new error.
+- A long `--interval` is fine: the menu bar only marks a snapshot "(stale)" once
+  it is older than the daemon's interval plus about 210 s for slow CLI polls.
 - If the macOS Login Keychain locks during sleep or Wi-Fi takes a few seconds to
   reconnect on wake, a poll may show a brief error note and keep the last good
   reading until the next cycle succeeds. On notched MacBooks, long titles can be

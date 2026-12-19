@@ -11,11 +11,12 @@
     <string>-B</string>
     <string>__CHECKOUT__/ai-usages</string>
     <string>run</string>
+    <string>--launchd</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:__HOME__/.local/bin:/usr/bin:/bin</string>
+    <string>__PATH__</string>
     <key>AI_USAGES_STATE</key>
     <string>__HOME__/.local/state/ai-usages</string>
     <key>AI_USAGES_NOTIFY</key>

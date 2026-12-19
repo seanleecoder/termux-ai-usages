@@ -1,14 +1,30 @@
-#!/opt/homebrew/bin/python3 -I
-"""SwiftBar / xbar plugin showing live ai-usages data from snapshot.json.
-
-Symlink into SwiftBar's plugin directory (on Intel Macs, adjust the shebang to
-/usr/local/bin/python3 -I). The daemon writes <state>/snapshot.json under
-AI_USAGES_NOTIFY=menubar; this plugin only reads it and renders with
-ai_usages.notify.render so countdowns stay current between daemon ticks.
-"""
+#!/bin/sh
+''':'
+# sh part: SwiftBar's PATH is minimal, so pick the first Python 3.11+ (Apple Silicon or
+# Intel Homebrew, then PATH) and re-run this file with it. Python reads this as a string.
+for py in ${AI_USAGES_PYTHON_CANDIDATES:-/opt/homebrew/bin/python3 /usr/local/bin/python3} "$(command -v python3)"; do
+    if [ -x "$py" ] && "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+        exec "$py" -I -B "$0" "$@"
+    fi
+done
+echo 'ai-usages (needs Python 3.11+)'
+echo '---'
+echo 'Install it with: brew install python'
+exit 0
+':'''
+# SwiftBar / xbar plugin showing live ai-usages data from snapshot.json.
+#
+# Symlink into SwiftBar's plugin directory. The daemon writes <state>/snapshot.json under
+# AI_USAGES_NOTIFY=menubar; this plugin only reads it and renders with
+# ai_usages.notify.render so countdowns stay current between daemon ticks.
 import os
 import sys
 import time
+
+if sys.version_info < (3, 11):  # run directly with an old interpreter: show a menu, not a traceback
+    sys.stdout.write('ai-usages (needs Python 3.11+)\n---\n{0} is Python {1}\n'.format(
+        sys.executable, sys.version.split()[0]))
+    sys.exit(0)
 
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'src')
 if SRC not in sys.path:
@@ -19,7 +35,8 @@ from ai_usages.__main__ import lock_held  # noqa: E402
 from ai_usages.state import read_json  # noqa: E402
 
 LAUNCHD_LABEL = 'io.github.seanleecoder.ai-usages'
-STALE_DAEMON = 240  # seconds: interval (30s) + worst-case CLI poll timeouts (~180s)
+STALE_DAEMON = 240  # seconds: default interval (30s) + worst-case CLI poll timeouts (~210s)
+POLL_ALLOWANCE = STALE_DAEMON - 30
 
 
 def state_path():
@@ -37,16 +54,38 @@ def quote_param(value):
     return text
 
 
+def number(value):
+    """A finite int or float (not a bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float('inf'), float('-inf')):
+        return None
+    return value
+
+
 def valid_snapshot(snapshot):
     if not isinstance(snapshot, dict):
-        return None, None
+        return None, None, None
     providers = snapshot.get('providers')
     if not isinstance(providers, list) or not all(isinstance(p, dict) for p in providers):
-        return None, None
-    generated = snapshot.get('generated_at')
-    if isinstance(generated, bool) or not isinstance(generated, (int, float)):
-        generated = None
-    return providers, generated
+        return None, None, None
+    interval = number(snapshot.get('interval'))
+    return providers, number(snapshot.get('generated_at')), interval if interval and interval > 0 else None
+
+
+def stale_after(interval):
+    """Seconds without a new snapshot before the daemon looks wedged; a long --interval is not a wedge."""
+    return STALE_DAEMON if interval is None else max(STALE_DAEMON, interval + POLL_ALLOWANCE)
+
+
+def rendered(providers, now):
+    """(title, content), or None when the snapshot's provider records do not have the expected shape."""
+    if providers is None:
+        return None
+    try:
+        return notify.render(providers, now)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
 
 
 def action_lines(state):
@@ -61,7 +100,8 @@ def action_lines(state):
 def format_plugin(state, now=None):
     now = time.time() if now is None else now
     running = lock_held(state)
-    providers, generated = valid_snapshot(read_json(os.path.join(state, 'snapshot.json')))
+    providers, generated, interval = valid_snapshot(read_json(os.path.join(state, 'snapshot.json')))
+    shown = rendered(providers, now)
     lines = []
 
     if not running:
@@ -69,8 +109,8 @@ def format_plugin(state, now=None):
         lines.append('---')
         lines.append('Daemon is not running')
         lines.append(f'Restart: launchctl kickstart -k gui/$(id -u)/{LAUNCHD_LABEL} | font=Menlo')
-        if providers is not None:
-            _, content = notify.render(providers, now)
+        if shown is not None:
+            _, content = shown
             lines.append('---')
             lines.append('Last snapshot:')
             for item in content.splitlines():
@@ -79,7 +119,7 @@ def format_plugin(state, now=None):
         lines.append(action_lines(state)[1])
         return '\n'.join(lines) + '\n'
 
-    if providers is None:
+    if shown is None:
         lines.append('ai-usages (waiting)')
         lines.append('---')
         lines.append('Waiting for first snapshot...')
@@ -87,8 +127,8 @@ def format_plugin(state, now=None):
         lines.extend(action_lines(state))
         return '\n'.join(lines) + '\n'
 
-    title, content = notify.render(providers, now)
-    wedged = generated is not None and (now - generated) > STALE_DAEMON
+    title, content = shown
+    wedged = generated is not None and (now - generated) > stale_after(interval)
     menu_title = f'{sanitize(title)} (stale)' if wedged else sanitize(title)
     lines.append(menu_title)
     lines.append('---')

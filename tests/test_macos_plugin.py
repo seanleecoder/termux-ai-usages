@@ -3,14 +3,21 @@ import fcntl
 import importlib.util
 import json
 import os
+import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGIN_PATH = os.path.join(ROOT, 'macos', 'ai-usages.15s.py')
 ENTRY_PATH = os.path.join(ROOT, 'ai-usages')
+RENDER_PATH = os.path.join(ROOT, 'macos', 'render-launchagent.py')
+sys.path.insert(0, os.path.join(ROOT, 'src'))
+
+from ai_usages import __main__ as cli  # noqa: E402
 NOW = 1_776_000_000
 
 
@@ -97,6 +104,81 @@ class MacosPluginTest(unittest.TestCase):
         self.assertIn('Daemon is not running', lines)
         self.assertIn('Last snapshot:', lines)
         self.assertIn('CX: 5h 15% | font=Menlo trim=false', lines)
+
+    def test_long_interval_from_tick_is_not_stale_until_interval_plus_poll_allowance(self):
+        self.hold_lock()
+        collector = mock.Mock()
+        collector.collect.return_value = [
+            {'id': 'claude', 'name': 'CC', 'captured_at': NOW, 'note': None,
+             'windows': [{'label': '5h', 'used': 12, 'resets_at': None}]}]
+        with mock.patch.dict(os.environ, {'AI_USAGES_NOTIFY': 'menubar'}), \
+                mock.patch.object(cli.time, 'time', return_value=NOW):
+            cli.tick(collector, self.state, None, True, 'touch refresh', 600)
+        self.assertEqual(self.plugin.format_plugin(self.state, now=NOW + 300).splitlines()[0], 'CC 12')
+        output = self.plugin.format_plugin(self.state, now=NOW + 900)
+        self.assertEqual(output.splitlines()[0], 'CC 12 (stale)')
+        self.assertIn('daemon may be wedged', output)
+
+    def test_malformed_provider_records_fall_back_to_waiting_or_stopped(self):
+        malformed = {
+            'empty provider': [{}],
+            'missing name': [{'id': 'x', 'captured_at': None, 'note': None,
+                              'windows': [{'label': '5h', 'used': 1, 'resets_at': None}]}],
+            'malformed window': [{'id': 'x', 'name': 'X', 'captured_at': None, 'note': None, 'windows': [{}]}],
+        }
+        for running in (False, True):
+            if running:
+                self.hold_lock()
+            for case, providers in malformed.items():
+                with self.subTest(case=case, running=running):
+                    self.write_snapshot({'generated_at': NOW, 'providers': providers})
+                    lines = self.plugin.format_plugin(self.state, now=NOW).splitlines()
+                    self.assertEqual(lines[0], 'ai-usages (waiting)' if running else 'ai-usages (stopped)')
+                    self.assertNotIn('Last snapshot:', lines)
+
+    def test_launcher_skips_old_python_and_reports_when_none_qualifies(self):
+        old_dir, good_dir = os.path.join(self.state, 'old'), os.path.join(self.state, 'good')
+        os.makedirs(old_dir)
+        os.makedirs(good_dir)
+        old = os.path.join(old_dir, 'python3')
+        with open(old, 'w') as handle:  # an interpreter that fails the 3.11 check, like Apple's 3.9
+            handle.write('#!/bin/sh\nexit 1\n')
+        os.chmod(old, 0o755)
+        good = os.path.join(good_dir, 'python3')
+        os.symlink(sys.executable, good)
+        env = {'AI_USAGES_STATE': self.state, 'PATH': self.state}
+
+        def launch(candidates):
+            return subprocess.run(['/bin/sh', PLUGIN_PATH], capture_output=True, text=True,
+                                  env=dict(env, AI_USAGES_PYTHON_CANDIDATES=candidates))
+
+        found = launch(f'{old} {good}')
+        self.assertEqual((found.returncode, found.stderr), (0, ''))
+        self.assertEqual(found.stdout.splitlines()[0], 'ai-usages (stopped)')
+        missing = launch(old)
+        self.assertEqual((missing.returncode, missing.stderr), (0, ''))
+        self.assertEqual(missing.stdout.splitlines()[:2], ['ai-usages (needs Python 3.11+)', '---'])
+
+    def test_rendered_launchagent_path_finds_clis_outside_default_dirs(self):
+        home = os.path.join(self.state, 'home')
+        bun = os.path.join(home, '.bun', 'bin')
+        nvm = os.path.join(home, '.nvm', 'versions', 'node', 'v22.0.0', 'bin')
+        for directory, name in ((bun, 'grok'), (nvm, 'codex')):
+            os.makedirs(directory)
+            stub = os.path.join(directory, name)
+            with open(stub, 'w') as handle:
+                handle.write('#!/bin/sh\n')
+            os.chmod(stub, 0o755)
+        result = subprocess.run([sys.executable, '-I', '-B', RENDER_PATH, '--python', sys.executable], capture_output=True,
+                                env={'HOME': home, 'PATH': os.pathsep.join([bun, nvm, '/usr/bin', '/bin'])})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = plistlib.loads(result.stdout)
+        path = rendered['EnvironmentVariables']['PATH']
+        self.assertEqual(shutil.which('grok', path=path), os.path.join(bun, 'grok'))
+        self.assertEqual(shutil.which('codex', path=path), os.path.join(nvm, 'codex'))
+        self.assertEqual(rendered['ProgramArguments'][:4],
+                         [os.path.abspath(sys.executable), '-I', '-B', os.path.join(ROOT, 'ai-usages')])
+        self.assertNotIn('__', plistlib.dumps(rendered).decode())
 
     def test_entry_python_version_guard_rejects_below_3_11(self):
         code = (
