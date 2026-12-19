@@ -77,18 +77,30 @@ def publish_pid(state):
 def clock():
     """Seconds that keep counting while the device sleeps and never jump back.
 
-    CLOCK_BOOTTIME (Linux, Android) does both. Elsewhere the wall clock is the fallback:
-    time.monotonic() stops during suspend, which would delay the update after a wake.
+    CLOCK_BOOTTIME (Linux, Android) and CLOCK_MONOTONIC on Darwin do both. Elsewhere
+    the wall clock is the fallback: time.monotonic() stops during suspend on both
+    Linux and Darwin, which would delay the update after a wake.
     """
-    try:
-        return time.clock_gettime(time.CLOCK_BOOTTIME)
-    except (AttributeError, OSError):
-        return time.time()
+    candidates = ('CLOCK_BOOTTIME', 'CLOCK_MONOTONIC') if sys.platform == 'darwin' else ('CLOCK_BOOTTIME',)
+    for name in candidates:
+        clock_id = getattr(time, name, None)
+        if clock_id is None:
+            continue
+        try:
+            return time.clock_gettime(clock_id)
+        except OSError:
+            pass
+    return time.time()
 
 
 DEFAULT_INTERVAL = 30
 DEFAULT_POLL_INTERVAL = 180
 NO_NOTIFICATION = 'termux-notification not found: pkg install termux-api (and the Termux:API app)'
+MACOS_NO_NOTIFICATION = 'termux-notification not found: on macOS, set AI_USAGES_NOTIFY=menubar'
+
+
+def no_notification_message():
+    return MACOS_NO_NOTIFICATION if sys.platform == 'darwin' else NO_NOTIFICATION
 
 
 RUN_LOCK_FD = '_AI_USAGES_RUN_LOCK_FD'
@@ -117,8 +129,13 @@ def cmd_run(args):
         if not acquire_run_lock(state, lock):
             print('ai-usages is already running or busy starting or stopping', file=sys.stderr)
             return 1
-        if not notify.available():
-            print(NO_NOTIFICATION, file=sys.stderr)
+        try:
+            ready = notify.available()
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 1
+        if not ready:
+            print(no_notification_message(), file=sys.stderr)
             return 1
         return run_locked(args, state, daemon=inherited is not None)
 
@@ -348,8 +365,13 @@ def cmd_start(args):
                     print('ai-usages is busy starting or stopping', file=sys.stderr)
                     return 1
             time.sleep(LOCK_RETRY)
-        if not notify.available():
-            print(NO_NOTIFICATION, file=sys.stderr)
+        try:
+            ready = notify.available()
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 1
+        if not ready:
+            print(no_notification_message(), file=sys.stderr)
             return 1
         path = os.path.join(state, 'run.log')
         with suppress(FileNotFoundError):

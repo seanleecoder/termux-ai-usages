@@ -342,6 +342,7 @@ current settings and run the installer from the new checkout.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `AI_USAGES_STATE` | `~/.local/state/ai-usages` | state directory |
+| `AI_USAGES_NOTIFY` | `termux` | delivery backend: `termux` (Termux:API notification) or `menubar` (snapshot only, for macOS SwiftBar/xbar) |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's settings, as Claude Code uses it |
 | `CODEX_HOME` | `~/.codex` | Codex's sessions and config, as Codex uses it |
 
@@ -350,6 +351,93 @@ Claude, and agy if you override the default and use the hooks. The CLI
 resolves relative state paths from its invocation directory. A standalone
 hook still displays its status line with a relative override and skips
 saving usage data.
+
+## macOS
+
+On macOS, the status lines work the same way and a menu bar plugin (via
+[SwiftBar](https://github.com/swiftbar/SwiftBar) or xbar) replaces Android's
+ongoing notification.
+
+### 1. Checkout and CLI wrapper
+
+Clone into a permanent directory outside macOS TCC-protected folders (`~/Desktop`,
+`~/Documents`, `~/Downloads`), because `install-statuslines` writes absolute script
+paths into settings and `launchd` jobs are blocked in TCC folders:
+
+```sh
+git clone https://github.com/seanleecoder/termux-ai-usages ~/src/termux-ai-usages
+mkdir -p ~/.local/bin
+cat > ~/.local/bin/ai-usages <<'EOF'
+#!/bin/sh
+exec /opt/homebrew/bin/python3 -I -B "$HOME/src/termux-ai-usages/ai-usages" "$@"
+EOF
+chmod 755 ~/.local/bin/ai-usages
+```
+
+Use `/usr/local/bin/python3` on Intel Macs. The wrapper pins Homebrew Python
+(3.11+, required for `tomllib`) instead of Apple's `/usr/bin/python3` (3.9.x)
+while keeping `ai-usages`'s Termux shebang intact.
+
+### 2. Matching status lines
+
+Ensure `~/.codex/config.toml` has a single-line `status_line` entry under `[tui]`
+if you use Codex, then run:
+
+```sh
+ai-usages install-statuslines
+```
+
+The three status-line scripts (`claude_statusline.py`, `agy_statusline.py`,
+`claude_tee.py`) use only Python 3.9-compatible stdlib, so `python3 -I` works
+even when a GUI-launched session resolves `/usr/bin/python3`. Do not alias
+`/Applications/Grok Build.app/Contents/Resources/app/bin/grok-build` to `grok`:
+that is the GUI launcher, not the `grok` CLI (`grok usage --json`).
+
+### 3. Menu bar display and `launchd` supervision
+
+Install SwiftBar and symlink `macos/ai-usages.15s.py` into SwiftBar's plugin
+folder (adjust its shebang to `/usr/local/bin/python3 -I` on Intel Macs):
+
+```sh
+brew install --cask swiftbar
+# Point SwiftBar's plugin folder at e.g. ~/.config/swiftbar/plugins, then:
+mkdir -p ~/.config/swiftbar/plugins
+ln -s ~/src/termux-ai-usages/macos/ai-usages.15s.py ~/.config/swiftbar/plugins/ai-usages.15s.py
+```
+
+Create the private state directory, render the LaunchAgent plist with concrete
+absolute paths (`launchd` does not expand `~` or `$HOME`), and load it:
+
+```sh
+mkdir -m 700 -p ~/.local/state/ai-usages
+mkdir -p ~/Library/LaunchAgents
+# Copy macos/io.github.seanleecoder.ai-usages.plist.example to
+# ~/Library/LaunchAgents/io.github.seanleecoder.ai-usages.plist and replace
+# __PYTHON__, __CHECKOUT__, and __HOME__.
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/io.github.seanleecoder.ai-usages.plist
+```
+
+Manage the LaunchAgent with `launchctl`:
+
+- Stop: `ai-usages stop` (exits 0; `KeepAlive.SuccessfulExit = false` keeps it
+  stopped while still auto-restarting after crashes) or
+  `launchctl bootout "gui/$(id -u)/io.github.seanleecoder.ai-usages"`.
+- Restart under `launchd` after `ai-usages stop`:
+  `launchctl kickstart -k "gui/$(id -u)/io.github.seanleecoder.ai-usages"`.
+  Do not run `ai-usages start` while the LaunchAgent is loaded, or both will
+  contend for `run.lock`.
+
+Notes for macOS:
+
+- Clicking **Refresh** in the menu bar touches `<state>/refresh` to wake the
+  daemon for a live poll. Live CLI polls take several seconds; the updated
+  numbers appear on the next 15 s SwiftBar refresh.
+- Under `launchd`, `ai-usages run` does not self-rotate `run.log`; truncate
+  `~/.local/state/ai-usages/run.log` periodically if errors accumulate.
+- If the macOS Login Keychain locks during sleep or Wi-Fi takes a few seconds to
+  reconnect on wake, a poll may show a brief error note and keep the last good
+  reading until the next cycle succeeds. On notched MacBooks, long titles can be
+  clipped if the menu bar is crowded.
 
 ## Troubleshooting
 

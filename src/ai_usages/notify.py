@@ -1,7 +1,10 @@
-"""Turn providers into notification text and post it with Termux:API."""
+"""Turn providers into notification text and deliver via Termux:API or the menubar backend."""
+import os
 import shutil
 import subprocess
 import time
+
+BACKENDS = ('termux', 'menubar')
 
 STALE = 15 * 60
 ALERT = 80  # a window at or above this percent gets a ⚠
@@ -89,7 +92,19 @@ def render(providers, now=None):
     return title, '\n'.join(line(p, now) for p in providers)
 
 
+def backend():
+    """Return the selected notification backend ('termux' by default, or 'menubar')."""
+    raw = os.environ.get('AI_USAGES_NOTIFY', '').strip()
+    if not raw:
+        return 'termux'
+    if raw not in BACKENDS:
+        raise ValueError(f'unknown AI_USAGES_NOTIFY backend {raw!r} (expected one of: {", ".join(BACKENDS)})')
+    return raw
+
+
 def available():
+    if backend() == 'menubar':
+        return True
     return shutil.which('termux-notification') is not None
 
 
@@ -108,7 +123,9 @@ def call(command, timeout=None):
 
 
 def post(title, content, refresh_command=None):
-    """Show or update the notification; True when termux-notification succeeded."""
+    """Show or update the notification; True when delivery succeeded."""
+    if backend() == 'menubar':
+        return True
     command = ['termux-notification', '--id', NOTIFICATION_ID, '--ongoing', '--alert-once',
                '--priority', 'low', '--title', title, '--content', content]
     if refresh_command:
@@ -117,6 +134,11 @@ def post(title, content, refresh_command=None):
 
 
 def remove():
+    try:
+        if backend() == 'menubar':
+            return
+    except ValueError:
+        return
     if shutil.which('termux-notification-remove'):
         call(['termux-notification-remove', NOTIFICATION_ID], min(CLEANUP_TIMEOUT, TIMEOUT))
 

@@ -987,7 +987,7 @@ for line in sys.stdin:
         break
 """,
             'agy': """import os, subprocess
-assert os.environ['AI_USAGES_STATE'] == os.getcwd()
+assert os.path.realpath(os.environ['AI_USAGES_STATE']) == os.path.realpath(os.getcwd())
 used = int(subprocess.check_output(['usage-helper']))
 print(f'Gemini Models\tFive Hour Limit Remaining\t{100-used}%\t1970-01-01T00:00:00Z')
 """,
@@ -1063,6 +1063,24 @@ class NotifyTest(unittest.TestCase):
     def test_remove_never_raises(self):
         with mock.patch('shutil.which', return_value='/bin/x'), \
                 mock.patch('subprocess.run', side_effect=subprocess.TimeoutExpired('x', 30)):
+            notify.remove()
+
+    def test_backend_selection_and_menubar_mode(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('AI_USAGES_NOTIFY', None)
+            self.assertEqual(notify.backend(), 'termux')
+        with mock.patch.dict(os.environ, {'AI_USAGES_NOTIFY': 'menubar'}):
+            self.assertEqual(notify.backend(), 'menubar')
+            with mock.patch('shutil.which', return_value=None), \
+                    mock.patch('subprocess.run') as run:
+                self.assertTrue(notify.available())
+                self.assertTrue(notify.post('t', 'c'))
+                notify.remove()
+            run.assert_not_called()
+        with mock.patch.dict(os.environ, {'AI_USAGES_NOTIFY': 'bogus'}):
+            with self.assertRaisesRegex(ValueError, 'unknown AI_USAGES_NOTIFY'):
+                notify.available()
+            # remove() stays non-raising even with an invalid backend setting
             notify.remove()
 
 
@@ -1150,6 +1168,33 @@ class RunLoopTest(TempState):
     def test_boot_clock_counts_forward(self):
         first = cli.clock()
         self.assertGreaterEqual(cli.clock(), first)
+
+    def test_darwin_clock_uses_monotonic_when_boottime_absent(self):
+        fake_time = mock.Mock(spec=['CLOCK_MONOTONIC', 'clock_gettime', 'time'])
+        fake_time.CLOCK_MONOTONIC = 6
+        fake_time.clock_gettime.return_value = 1234.5
+        fake_time.time.return_value = 9999.0
+        with mock.patch.object(cli.sys, 'platform', 'darwin'), \
+                mock.patch.object(cli, 'time', fake_time):
+            self.assertEqual(cli.clock(), 1234.5)
+        fake_time.clock_gettime.assert_called_once_with(6)
+
+    def test_non_darwin_clock_falls_back_to_wall_time_without_boottime(self):
+        fake_time = mock.Mock(spec=['CLOCK_MONOTONIC', 'clock_gettime', 'time'])
+        fake_time.CLOCK_MONOTONIC = 1
+        fake_time.clock_gettime.return_value = 1234.5
+        fake_time.time.return_value = 9999.0
+        with mock.patch.object(cli.sys, 'platform', 'linux'), \
+                mock.patch.object(cli, 'time', fake_time):
+            self.assertEqual(cli.clock(), 9999.0)
+        fake_time.clock_gettime.assert_not_called()
+
+    def test_invalid_notify_backend_fails_cleanly_in_run(self):
+        with mock.patch.dict(os.environ, {'AI_USAGES_NOTIFY': 'bogus'}), \
+                redirect_stderr(io.StringIO()) as err:
+            code = cli.cmd_run(argparse.Namespace(interval=30, poll_interval=0))
+        self.assertEqual(code, 1)
+        self.assertIn('unknown AI_USAGES_NOTIFY', err.getvalue())
 
     def test_cleanup_runs_when_remove_fails(self):
         with self.assertRaises(RuntimeError):
@@ -1317,16 +1362,25 @@ class StartStopTest(TempState):
 
     def test_stop_allows_hung_cleanup_to_finish(self):
         markers = os.path.join(self.tmp.name, 'cleanup')
+        sh = shutil.which('sh')
+        sleep = shutil.which('sleep')
         # The wake-lock tools exist only to show that the loop never calls them.
         for name in ('termux-notification', 'termux-notification-remove', 'termux-wake-lock', 'termux-wake-unlock'):
             path = os.path.join(self.tmp.name, name)
             with open(path, 'w') as handle:
-                handle.write(f'#!{sys.executable}\n')
-                if name != 'termux-notification':
-                    handle.write(f'import time\nwith open({markers!r}, "a") as out:\n'
-                                 f'    print({name!r}, file=out)\n')
-                if name == 'termux-notification-remove':
-                    handle.write('time.sleep(30)\n')
+                if sh and sleep:
+                    handle.write(f'#!{sh}\n')
+                    if name != 'termux-notification':
+                        handle.write(f'printf "%s\\n" {shlex.quote(name)} >> {shlex.quote(markers)}\n')
+                    if name == 'termux-notification-remove':
+                        handle.write(f'exec {shlex.quote(sleep)} 30\n')
+                else:
+                    handle.write(f'#!{sys.executable}\n')
+                    if name != 'termux-notification':
+                        handle.write(f'import time\nwith open({markers!r}, "a") as out:\n'
+                                     f'    print({name!r}, file=out)\n')
+                    if name == 'termux-notification-remove':
+                        handle.write('time.sleep(30)\n')
             os.chmod(path, 0o700)
 
         self.assertGreater(cli.STOP_TIMEOUT, notify.CLEANUP_TIMEOUT + collectors.CODEX_EXIT_TIMEOUT)
@@ -1353,6 +1407,22 @@ class StartCommandTest(TempState):
         code, popen, err = self.start(available=False)
         self.assertEqual(code, 1)
         self.assertIn('termux-notification not found', err)
+        popen.assert_not_called()
+
+    def test_invalid_notify_backend_fails_before_spawning(self):
+        with mock.patch.dict(os.environ, {'AI_USAGES_NOTIFY': 'bogus'}), \
+                mock.patch.object(cli.subprocess, 'Popen') as popen, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(['start'])
+        self.assertEqual(code, 1)
+        self.assertIn('unknown AI_USAGES_NOTIFY', err.getvalue())
+        popen.assert_not_called()
+
+    def test_darwin_missing_notification_hints_menubar(self):
+        with mock.patch.object(cli.sys, 'platform', 'darwin'):
+            code, popen, err = self.start(available=False)
+        self.assertEqual(code, 1)
+        self.assertIn('AI_USAGES_NOTIFY=menubar', err)
         popen.assert_not_called()
 
     def test_spawns_in_state_directory_with_intervals(self):
