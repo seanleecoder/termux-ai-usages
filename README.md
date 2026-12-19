@@ -397,7 +397,8 @@ that is the GUI launcher, not the `grok` CLI (`grok usage --json`).
 
 Install SwiftBar and symlink `macos/ai-usages.15s.py` into SwiftBar's plugin
 folder. The plugin finds a Python 3.11+ itself (Apple Silicon or Intel Homebrew,
-then `python3` on PATH); without one it shows "needs Python 3.11+" in the menu bar:
+then `python3` on PATH other than Apple's `/usr/bin/python3`); without one it shows
+"needs Python 3.11+" in the menu bar:
 
 ```sh
 brew install --cask swiftbar
@@ -410,8 +411,15 @@ Run the renderer **from the login shell where your CLIs work**. The LaunchAgent
 uses the absolute directories on your shell's `PATH` plus common install locations.
 A CLI outside that search path may disappear from the menu. The renderer also
 copies nonempty `CODEX_HOME` and `CLAUDE_CONFIG_DIR` settings so the daemon uses
-the same accounts as your shell. Relative profile paths start at the directory
-where you run the renderer.
+the same accounts as your shell, and a nonempty `AI_USAGES_STATE` so it uses the
+same state directory as your shell and the status-line hooks. Relative paths
+start at the directory where you run the renderer.
+
+The plugin uses its own `AI_USAGES_STATE` if SwiftBar sets one, then the state
+directory of the installed LaunchAgent, then `~/.local/state/ai-usages`, so it
+follows a custom state directory without any SwiftBar setup. Run `ai-usages stop`
+with the same `AI_USAGES_STATE` as the agent. An installed plist keeps its state
+directory until you re-render and reload it.
 
 The renderer tries the Apple Silicon and Intel Homebrew Python paths in order,
 then the interpreter running the renderer. It checks for Python 3.11+ before
@@ -425,7 +433,7 @@ replacing the existing file or unloading the running job.
 ```sh
 (
   set -e
-  mkdir -m 700 -p "$HOME/.local/state/ai-usages"
+  mkdir -m 700 -p "${AI_USAGES_STATE:-$HOME/.local/state/ai-usages}"
   mkdir -p "$HOME/Library/LaunchAgents"
   label=io.github.seanleecoder.ai-usages
   domain="gui/$(id -u)"
@@ -442,8 +450,8 @@ replacing the existing file or unloading the running job.
 )
 ```
 
-Run the block again after changing profiles or `PATH`, moving a CLI, or switching
-Node versions. Existing plists keep the settings from the last render.
+Run the block again after changing profiles, `AI_USAGES_STATE` or `PATH`, moving
+a CLI, or switching Node versions. Existing plists keep the settings from the last render.
 
 Manage the LaunchAgent with `launchctl`:
 
@@ -457,6 +465,12 @@ Manage the LaunchAgent with `launchctl`:
   and stays stopped. After `ai-usages stop`, use the `kickstart` command above
   to restore supervision. If the lock stays busy for one second without a
   confirmed owner, the agent exits 1 so `launchd` can retry after 30 seconds.
+- A notification configuration error (an unknown `AI_USAGES_NOTIFY`, or
+  `termux` without `termux-notification`) is logged once and leaves the agent
+  stopped instead of retrying every 30 seconds. Fix it by re-rendering with the
+  install block above. After editing the plist by hand, reload it with
+  `launchctl bootout` followed by `launchctl bootstrap` (the install block would
+  re-render over your edit); `kickstart` alone does not re-read the plist.
 
 Notes for macOS:
 

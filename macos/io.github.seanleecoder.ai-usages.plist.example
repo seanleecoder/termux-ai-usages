@@ -18,12 +18,12 @@
     <key>PATH</key>
     <string>__PATH__</string>
     <key>AI_USAGES_STATE</key>
-    <string>__HOME__/.local/state/ai-usages</string>
+    <string>__STATE__</string>
     <key>AI_USAGES_NOTIFY</key>
     <string>menubar</string>
   </dict>
   <key>WorkingDirectory</key>
-  <string>__HOME__/.local/state/ai-usages</string>
+  <string>__STATE__</string>
   <key>ProcessType</key>
   <string>Standard</string>
   <key>RunAtLoad</key>
@@ -36,8 +36,8 @@
   <key>ThrottleInterval</key>
   <integer>30</integer>
   <key>StandardOutPath</key>
-  <string>__HOME__/.local/state/ai-usages/run.log</string>
+  <string>__STATE__/run.log</string>
   <key>StandardErrorPath</key>
-  <string>__HOME__/.local/state/ai-usages/run.log</string>
+  <string>__STATE__/run.log</string>
 </dict>
 </plist>

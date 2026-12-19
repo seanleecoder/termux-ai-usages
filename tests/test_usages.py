@@ -1190,11 +1190,19 @@ class RunLoopTest(TempState):
         fake_time.clock_gettime.assert_not_called()
 
     def test_invalid_notify_backend_fails_cleanly_in_run(self):
-        with mock.patch.dict(os.environ, {'AI_USAGES_NOTIFY': 'bogus'}), \
-                redirect_stderr(io.StringIO()) as err:
-            code = cli.cmd_run(argparse.Namespace(interval=30, poll_interval=0))
-        self.assertEqual(code, 1)
-        self.assertIn('unknown AI_USAGES_NOTIFY', err.getvalue())
+        # launchd restarts a job that exits 1 every 30 s; a configuration error cannot heal, so exit 0 there.
+        cases = {'unknown backend': ('bogus', 'unknown AI_USAGES_NOTIFY'),
+                 'termux-notification missing': ('termux', 'termux-notification not found')}
+        for name, (backend, message) in cases.items():
+            for launchd, expected in ((False, 1), (True, 0)):
+                with self.subTest(name, launchd=launchd), \
+                        mock.patch.dict(os.environ, {'AI_USAGES_NOTIFY': backend}), \
+                        mock.patch.object(notify.shutil, 'which', return_value=None), \
+                        mock.patch.object(cli, 'run_locked') as loop, redirect_stderr(io.StringIO()) as err:
+                    code = cli.cmd_run(argparse.Namespace(interval=30, poll_interval=0, launchd=launchd))
+                    self.assertEqual(code, expected)
+                    self.assertIn(message, err.getvalue())
+                    loop.assert_not_called()
 
     def test_launchd_lock_contention(self):
         with open(os.path.join(self.state, 'run.lock'), 'a') as lock, \

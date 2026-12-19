@@ -47,9 +47,10 @@ def cmd_status(args):
 
 def tick(collector, state, last, force, refresh_command, interval=None):
     """One update: collect, save the snapshot, post if the text changed. Returns what is shown."""
-    now = time.time()
-    providers = collector.collect(now, force=force)
+    providers = collector.collect(time.time(), force=force)
+    # Stamp completion: the next wait starts now, so the plugin's staleness budget covers one poll.
     # interval lets the menu bar plugin tell a long --interval from a wedged daemon.
+    now = time.time()
     write_json(os.path.join(state, 'snapshot.json'),
                {'generated_at': now, 'interval': DEFAULT_INTERVAL if interval is None else interval,
                 'providers': providers})
@@ -141,14 +142,15 @@ def cmd_run(args):
                 return 1
             print('ai-usages is already running or busy starting or stopping', file=sys.stderr)
             return 1
+        # Under launchd a configuration error exits 0: SuccessfulExit=false would retry it every 30 s forever.
         try:
             ready = notify.available()
         except ValueError as error:
             print(str(error), file=sys.stderr)
-            return 1
+            return 0 if launchd else 1
         if not ready:
             print(no_notification_message(), file=sys.stderr)
-            return 1
+            return 0 if launchd else 1
         if launchd:
             rotate_daemon_log(state)  # launchd appends to run.log forever: cap it before starting
         return run_locked(args, state, daemon=inherited is not None or launchd)
@@ -1051,8 +1053,9 @@ def main(argv=None):
                                '0 turns live reads off)')
         if name == 'run':
             loop.add_argument('--launchd', action='store_true',
-                              help='supervised by launchd: exit 0 for a confirmed running daemon, '
-                                   'exit 1 on lock timeout for retry, and rotate run.log')
+                              help='supervised by launchd: exit 0 for a confirmed running daemon or a '
+                                   'notification configuration error, exit 1 on lock timeout for retry, '
+                                   'and rotate run.log')
         loop.set_defaults(func=func)
     sub.add_parser('stop').set_defaults(func=cmd_stop)
     install_hook = sub.add_parser('install-claude-hook')

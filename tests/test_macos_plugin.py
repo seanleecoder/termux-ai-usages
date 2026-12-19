@@ -119,6 +119,27 @@ class MacosPluginTest(unittest.TestCase):
         self.assertEqual(output.splitlines()[0], 'CC 12 (stale)')
         self.assertIn('daemon may be wedged', output)
 
+    def test_slow_polls_are_not_stale_because_the_snapshot_records_completion(self):
+        self.hold_lock()
+        clock = [NOW]
+
+        def slow_collect(now, force=False):
+            clock[0] += 180  # every CLI close to its timeout
+            return [{'id': 'claude', 'name': 'CC', 'captured_at': now, 'note': None,
+                     'windows': [{'label': '5h', 'used': 12, 'resets_at': None}]}]
+
+        collector = mock.Mock()
+        collector.collect.side_effect = slow_collect
+        with mock.patch.dict(os.environ, {'AI_USAGES_NOTIFY': 'menubar'}), \
+                mock.patch.object(cli.time, 'time', side_effect=lambda: clock[0]):
+            cli.tick(collector, self.state, None, True, 'touch refresh', 30)
+        with open(os.path.join(self.state, 'snapshot.json'), encoding='utf-8') as handle:
+            self.assertEqual(json.load(handle)['generated_at'], NOW + 180)
+        # Interval plus the next slow poll after this one started: still a healthy daemon.
+        self.assertEqual(self.plugin.format_plugin(self.state, now=NOW + 350).splitlines()[0], 'CC 12')
+        stale = NOW + 180 + self.plugin.STALE_DAEMON + 1
+        self.assertEqual(self.plugin.format_plugin(self.state, now=stale).splitlines()[0], 'CC 12 (stale)')
+
     def test_malformed_provider_records_fall_back_to_waiting_or_stopped(self):
         malformed = {
             'empty provider': [{}],
@@ -159,6 +180,17 @@ class MacosPluginTest(unittest.TestCase):
         self.assertEqual((missing.returncode, missing.stderr), (0, ''))
         self.assertEqual(missing.stdout.splitlines()[:2], ['ai-usages (needs Python 3.11+)', '---'])
 
+    def test_launcher_never_probes_apple_python(self):
+        # Without the Command Line Tools, running Apple's stub opens their install dialog on every refresh.
+        if not os.path.exists('/usr/bin/python3'):
+            self.skipTest('no /usr/bin/python3')
+        result = subprocess.run(['/bin/sh', '-x', PLUGIN_PATH], capture_output=True, text=True,
+                                env={'AI_USAGES_STATE': self.state, 'PATH': '/usr/bin:/bin',
+                                     'AI_USAGES_PYTHON_CANDIDATES': os.path.join(self.state, 'missing')})
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.splitlines()[0], 'ai-usages (needs Python 3.11+)')
+        self.assertNotIn('/usr/bin/python3 -c', result.stderr)
+
     def test_rendered_launchagent_path_finds_clis_outside_default_dirs(self):
         home = os.path.join(self.state, 'home')
         bun = os.path.join(home, '.bun', 'bin')
@@ -196,6 +228,41 @@ class MacosPluginTest(unittest.TestCase):
                     self.assertEqual(cli.Collector(cwd).codex.home, expected.get('CODEX_HOME', cwd + '/.codex'))
                     base = expected.get('CLAUDE_CONFIG_DIR', cwd + '/.claude')
                     self.assertEqual(cli.claude_settings(), os.path.join(base, 'settings.json'))
+
+    def test_launchagent_state_is_shared_with_shell_and_plugin(self):
+        cwd = os.path.realpath(self.state)
+        home = os.path.join(cwd, 'home')
+        default = os.path.join(home, '.local', 'state', 'ai-usages')
+        spaced = os.path.join(cwd, 'Application Support', 'ai-usages')
+        cases = {'absolute with spaces': (spaced, spaced),
+                 'relative with a placeholder name': ('state/__HOME__', os.path.join(cwd, 'state', '__HOME__')),
+                 'unset': (None, default), 'empty': ('', default)}
+        plists = {}
+        for name, (raw, expected) in cases.items():
+            with self.subTest(name):
+                env = {'HOME': home, 'PATH': '/usr/bin'}
+                if raw is not None:
+                    env['AI_USAGES_STATE'] = raw
+                result = subprocess.run([sys.executable, '-I', '-B', RENDER_PATH, '--python', sys.executable],
+                                        cwd=cwd, env=env, capture_output=True, check=True)
+                job = plistlib.loads(result.stdout)
+                self.assertEqual((job['EnvironmentVariables']['AI_USAGES_STATE'], job['WorkingDirectory'],
+                                  job['StandardOutPath'], job['StandardErrorPath']),
+                                 (expected, expected, expected + '/run.log', expected + '/run.log'))
+                if '__' not in (raw or ''):
+                    for placeholder in ('__STATE__', '__PYTHON__', '__CHECKOUT__', '__PATH__', '__HOME__'):
+                        self.assertNotIn(placeholder, result.stdout.decode())
+                plists[name] = result.stdout
+
+        agents = os.path.join(home, 'Library', 'LaunchAgents')
+        os.makedirs(agents)
+        with open(os.path.join(agents, self.plugin.LAUNCHD_LABEL + '.plist'), 'wb') as handle:
+            handle.write(plists['absolute with spaces'])
+        with mock.patch.dict(os.environ, {'HOME': home}):
+            os.environ.pop('AI_USAGES_STATE', None)
+            self.assertEqual(self.plugin.state_path(), spaced)
+            os.environ['AI_USAGES_STATE'] = cwd
+            self.assertEqual(self.plugin.state_path(), cwd)
 
     def test_launchagent_python_selection(self):
         good = os.path.join(self.state, 'stable-python')

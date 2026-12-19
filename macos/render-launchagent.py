@@ -4,7 +4,7 @@
 Run it from the login shell where claude, codex, agy and grok work. launchd does not
 inherit that shell's PATH, and a CLI whose directory is missing from the plist's PATH
 silently disappears from the menu bar. Re-render and reload after changing PATH,
-CODEX_HOME or CLAUDE_CONFIG_DIR. Relative profiles use the current directory.
+CODEX_HOME, CLAUDE_CONFIG_DIR or AI_USAGES_STATE. Relative paths use the current directory.
 
     python3 -I -B macos/render-launchagent.py | plutil -lint -
 
@@ -13,6 +13,7 @@ Only the plist goes to stdout; errors go to stderr.
 import argparse
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -34,10 +35,9 @@ def launchd_path(raw):
 
 
 def substitute(value, values):
+    """Replace placeholders in one pass, so a path containing a placeholder name stays literal."""
     if isinstance(value, str):
-        for key, replacement in values.items():
-            value = value.replace(key, replacement)
-        return value
+        return re.sub('|'.join(map(re.escape, values)), lambda match: values[match.group(0)], value)
     if isinstance(value, list):
         return [substitute(item, values) for item in value]
     if isinstance(value, dict):
@@ -45,10 +45,16 @@ def substitute(value, values):
     return value
 
 
-def render(python, home, path, profiles):
+def state_dir(raw, home):
+    """The CLI's state directory: a nonempty override from the current directory, else the default."""
+    return os.path.abspath(raw or os.path.join(home, '.local', 'state', 'ai-usages'))
+
+
+def render(python, home, path, profiles, state=None):
     with open(TEMPLATE, 'rb') as handle:
         template = plistlib.load(handle)
-    values = {'__PYTHON__': python, '__CHECKOUT__': CHECKOUT, '__HOME__': home, '__PATH__': launchd_path(path)}
+    values = {'__PYTHON__': python, '__CHECKOUT__': CHECKOUT, '__HOME__': home, '__PATH__': launchd_path(path),
+              '__STATE__': state_dir(state, home)}
     job = substitute(template, values)
     job['EnvironmentVariables'].update(profiles)
     return plistlib.dumps(job)
@@ -92,7 +98,8 @@ def main(argv=None):
     # launchd changes directory before starting the daemon. Keep the shell's profile paths.
     profiles = {key: os.path.join(os.getcwd(), os.environ[key])
                 for key in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR') if os.environ.get(key)}
-    sys.stdout.buffer.write(render(python, os.path.expanduser('~'), os.environ.get('PATH', ''), profiles))
+    sys.stdout.buffer.write(render(python, os.path.expanduser('~'), os.environ.get('PATH', ''), profiles,
+                                   os.environ.get('AI_USAGES_STATE')))
     return 0
 
 

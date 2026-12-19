@@ -2,8 +2,10 @@
 ''':'
 # sh part: SwiftBar's PATH is minimal, so pick the first Python 3.11+ (Apple Silicon or
 # Intel Homebrew, then PATH) and re-run this file with it. Python reads this as a string.
+# Apple's /usr/bin/python3 is never 3.11+, and without the Command Line Tools running it
+# opens their install dialog, so it is not probed.
 for py in ${AI_USAGES_PYTHON_CANDIDATES:-/opt/homebrew/bin/python3 /usr/local/bin/python3} "$(command -v python3)"; do
-    if [ -x "$py" ] && "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    if [ "$py" != /usr/bin/python3 ] && [ -x "$py" ] && "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
         exec "$py" -I -B "$0" "$@"
     fi
 done
@@ -18,6 +20,7 @@ exit 0
 # AI_USAGES_NOTIFY=menubar; this plugin only reads it and renders with
 # ai_usages.notify.render so countdowns stay current between daemon ticks.
 import os
+import plistlib
 import sys
 import time
 
@@ -39,8 +42,21 @@ STALE_DAEMON = 240  # seconds: default interval (30s) + worst-case CLI poll time
 POLL_ALLOWANCE = STALE_DAEMON - 30
 
 
+def launchagent_state():
+    """The absolute AI_USAGES_STATE the installed LaunchAgent runs with, or None."""
+    path = os.path.expanduser(f'~/Library/LaunchAgents/{LAUNCHD_LABEL}.plist')
+    try:
+        with open(path, 'rb') as handle:
+            state = plistlib.load(handle)['EnvironmentVariables']['AI_USAGES_STATE']
+    except Exception:  # missing, unreadable or malformed: fall back to the default
+        return None
+    return state if isinstance(state, str) and os.path.isabs(state) else None
+
+
 def state_path():
-    return os.path.abspath(os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages'))
+    """This plugin's own override, then the installed LaunchAgent's state, then the default."""
+    return os.path.abspath(os.environ.get('AI_USAGES_STATE') or launchagent_state()
+                           or os.path.expanduser('~/.local/state/ai-usages'))
 
 
 def sanitize(text):
