@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- The macOS LaunchAgent renderer now preserves `CODEX_HOME` and
+  `CLAUDE_CONFIG_DIR` and checks that the selected Python is 3.11 or newer.
+  Re-render and reload existing agents to pick up these settings.
+- `run --launchd` now lets launchd retry when the lock stays busy without
+  a published daemon PID. A confirmed running daemon still prevents retries.
+- The LaunchAgent renderer now also honours `AI_USAGES_STATE` for the agent's
+  state, working directory and log, and the menu bar plugin reads that state
+  directory from the installed plist. `ai-usages stop` in a shell with the same
+  setting stops the agent again. Re-render and reload existing agents.
+- Under `run --launchd`, a notification configuration error exits 0, so launchd
+  stops instead of retrying it every 30 seconds.
+- The menu bar plugin no longer probes Apple's `/usr/bin/python3`, which opens
+  the Command Line Tools installer on Macs without them.
+- Snapshots record when collection finished, so consecutive slow CLI polls no
+  longer mark a healthy daemon "(stale)".
+
 ## 0.3.0
 
 - `install-statuslines` now also sets a Claude Code status line,
