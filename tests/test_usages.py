@@ -59,6 +59,7 @@ class TempState(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {'AI_USAGES_STATE': self.state})
         patcher.start()
         self.addCleanup(patcher.stop)
+        os.environ.pop('AI_USAGES_NOTIFY', None)
 
 
 # A real statusline script to compare byte for byte with its wrapped output: the bundled one,
@@ -1041,6 +1042,10 @@ class RenderTest(unittest.TestCase):
 
 
 class NotifyTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop('AI_USAGES_NOTIFY', None)
+
     def test_post_reports_failure_without_raising(self):
         for outcome in (subprocess.TimeoutExpired('termux-notification', 30), OSError('gone')):
             with mock.patch('subprocess.run', side_effect=outcome):
@@ -1062,8 +1067,9 @@ class NotifyTest(unittest.TestCase):
 
     def test_remove_never_raises(self):
         with mock.patch('shutil.which', return_value='/bin/x'), \
-                mock.patch('subprocess.run', side_effect=subprocess.TimeoutExpired('x', 30)):
+                mock.patch('subprocess.run', side_effect=subprocess.TimeoutExpired('x', 30)) as run:
             notify.remove()
+        run.assert_called_once()
 
     def test_backend_selection_and_menubar_mode(self):
         with mock.patch.dict(os.environ, {}, clear=False):

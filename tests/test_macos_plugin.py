@@ -147,13 +147,16 @@ class MacosPluginTest(unittest.TestCase):
                               'windows': [{'label': '5h', 'used': 1, 'resets_at': None}]}],
             'malformed window': [{'id': 'x', 'name': 'X', 'captured_at': None, 'note': None, 'windows': [{}]}],
         }
+        for case, reset in (('infinite reset', float('inf')), ('huge reset', 10**400)):
+            malformed[case] = [{'id': 'x', 'name': 'X', 'captured_at': None, 'note': None,
+                                'windows': [{'label': '5h', 'used': 1, 'resets_at': reset}]}]
         for running in (False, True):
             if running:
                 self.hold_lock()
             for case, providers in malformed.items():
                 with self.subTest(case=case, running=running):
                     self.write_snapshot({'generated_at': NOW, 'providers': providers})
-                    lines = self.plugin.format_plugin(self.state, now=NOW).splitlines()
+                    lines = self.plugin.format_plugin(self.state, now=float(NOW)).splitlines()
                     self.assertEqual(lines[0], 'ai-usages (waiting)' if running else 'ai-usages (stopped)')
                     self.assertNotIn('Last snapshot:', lines)
 
@@ -167,7 +170,8 @@ class MacosPluginTest(unittest.TestCase):
         os.chmod(old, 0o755)
         good = os.path.join(good_dir, 'python3')
         os.symlink(sys.executable, good)
-        env = {'AI_USAGES_STATE': self.state, 'PATH': self.state}
+        env = {'AI_USAGES_STATE': self.state, 'PATH': self.state,
+               'PYTHONHOME': os.path.join(self.state, 'missing')}
 
         def launch(candidates):
             return subprocess.run(['/bin/sh', PLUGIN_PATH], capture_output=True, text=True,
@@ -189,7 +193,7 @@ class MacosPluginTest(unittest.TestCase):
                                      'AI_USAGES_PYTHON_CANDIDATES': os.path.join(self.state, 'missing')})
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.splitlines()[0], 'ai-usages (needs Python 3.11+)')
-        self.assertNotIn('/usr/bin/python3 -c', result.stderr)
+        self.assertNotRegex(result.stderr, r'(?m)^\+ /usr/bin/python3(?:\s|$)')
 
     def test_rendered_launchagent_path_finds_clis_outside_default_dirs(self):
         home = os.path.join(self.state, 'home')

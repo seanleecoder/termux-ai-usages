@@ -5,7 +5,7 @@
 # Apple's /usr/bin/python3 is never 3.11+, and without the Command Line Tools running it
 # opens their install dialog, so it is not probed.
 for py in ${AI_USAGES_PYTHON_CANDIDATES:-/opt/homebrew/bin/python3 /usr/local/bin/python3} "$(command -v python3)"; do
-    if [ "$py" != /usr/bin/python3 ] && [ -x "$py" ] && "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    if [ "$py" != /usr/bin/python3 ] && [ -x "$py" ] && "$py" -I -B -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
         exec "$py" -I -B "$0" "$@"
     fi
 done
@@ -100,7 +100,7 @@ def rendered(providers, now):
         return None
     try:
         return notify.render(providers, now)
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         return None
 
 
