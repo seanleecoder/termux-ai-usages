@@ -133,6 +133,51 @@ directory. Once `sv status ai-usages` reports that the service is down, use
 notification update before using `sv-enable ai-usages` to start it
 automatically whenever the Termux supervisor starts.
 
+#### Optional dedicated D-Bus session
+
+If live CLI polls leave a new `dbus-daemon` running each time, check whether
+the service has a session bus. Interactive shell settings may never reach
+the supervisor. With Termux's `dbus-daemon` and `dbus-send` installed, run
+one private bus under its own supervisor. Keep the notifier as the direct
+child of runit. In a Termux test, stopping a `dbus-run-session` wrapper left
+both its child and its bus running.
+
+Create a new service once, with the supervisor running:
+
+```sh
+(
+    set -eu
+    umask 077
+    bus="$PREFIX/var/service/ai-usages-bus"
+    stage=$(mktemp -d "$PREFIX/var/bus.XXXXXX")
+    cat > "$stage/run" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+set -eu
+umask 077
+exec /data/data/com.termux/files/usr/bin/dbus-daemon --session --nofork --nopidfile --address="unix:path=$PWD/bus"
+EOF
+    chmod 700 "$stage/run"
+    mv -nT "$stage" "$bus"
+    test ! -d "$stage"
+)
+```
+
+Wait for `sv status ai-usages-bus` to show a running service. Back up
+`$PREFIX/var/service/ai-usages/run` outside the service tree. Insert these
+lines before the startup message in that file:
+
+```sh
+export DBUS_SESSION_BUS_ADDRESS="unix:path=/data/data/com.termux/files/usr/var/service/ai-usages-bus/bus"
+dbus-send --session --print-reply --reply-timeout=2000 --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null || exit 1
+```
+
+Run `sv restart ai-usages`. The probe lets runit retry if the bus is still
+starting. Check fresh provider timestamps and watch for new private daemons
+over several live polls and a restart. To undo, restore the original run
+file, restart the notifier, then run `sv-disable ai-usages-bus`.
+
+#### Managing the notifier
+
 The supervisor itself starts when a Termux login shell opens, so after a
 reboot the service stays down until you open Termux. To start it at boot
 instead, see [Start at boot](#start-at-boot).
