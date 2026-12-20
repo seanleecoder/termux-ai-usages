@@ -13,8 +13,9 @@ GB: 1mo 12% ↻12d
 
 Every number is the percent **used**. `?` means unknown (never shown as 0%),
 `reset` means the window has rolled over since the last reading, and
-`(2d old)` marks data older than 15 minutes. Claude shows that age beside
-the affected window. In the title, `–` is a window
+`(2d old)` shows how long ago usage was measured. Antigravity shows the age
+from one minute onward. Other tools show it after 15 minutes, with Claude
+showing it beside the affected window. In the title, `–` is a window
 that has reset and `⚠` marks a window at 80% or more (also in the lines).
 
 This is an unofficial tool, not affiliated with or endorsed by Anthropic,
@@ -57,7 +58,7 @@ Set Termux's battery usage to Unrestricted so Android does not stop it.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--interval SECONDS` | 30 | how often local files are checked and the notification updated |
-| `--poll-interval SECONDS` | 180 | how often each CLI is asked for live usage; 0 turns live reads off |
+| `--poll-interval SECONDS` | 180 | base interval between live reads. Idle agy polls back off. Set 0 to disable live reads, including Refresh |
 
 Before upgrading or moving a checkout with a running notifier, stop it with
 that checkout's `ai-usages stop` or, for a supervised notifier, `sv down ai-usages`.
@@ -259,8 +260,20 @@ start once the boot task returns.
 | --- | --- | --- |
 | Claude Code | `claude -p /usage --no-session-persistence` every 3 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by `claude_tee.py` from the statusLine input | always |
 | Codex | `account/rateLimits/read` via `codex app-server` every 3 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
-| Antigravity | Gemini quota from the agy status line while a session runs, otherwise `agy -p /usage` every 3 minutes (no conversation is saved) | always |
+| Antigravity | Gemini quota from the agy status line or `agy -p /usage` with idle backoff (no conversation is saved) | on a fresh status line or successful poll |
 | Grok Build | `grok usage --json` every 3 minutes: `?` with a note until a signed-in poll succeeds (signed out, failing or polling disabled), then the last reading. A failed poll's note names the cause where grok's error is recognized: `timed out`, `needs sign-in`, `rate-limited`, `network error`, `not available for this plan` or `grok-termux wrapper failed`; otherwise `failed (exit N)`. The reported plan period is shown in short form, such as `1mo` or `7d`. | on a successful poll |
+
+The daemon checks the agy status line on each local tick. Without a fresh
+reading, the default waits between live agy polls are 3, 6, 12, 24 and then
+30 minutes, including after failures. A configured base interval above 30
+minutes is preserved. A fresh status line resets the wait and supplies the
+reading. Without the status line installed, agy always follows the idle
+schedule. Other providers keep their own schedules.
+
+**Refresh** bypasses the wait when live reads are enabled. The next wait starts
+from that attempt. Neither a manual nor a scheduled probe counts as session
+activity. A failed poll keeps the last good reading and its age with an error
+note, or shows `?` when no reading is available.
 
 A tool whose CLI is missing still shows what it saved earlier (Claude's
 statusLine record, Codex's session logs, agy's status line), without live

@@ -125,6 +125,8 @@ def render(data, now):
 
 def save(data, now):
     """Keep only the numeric fields of each quota bucket."""
+    if os.environ.get('AI_USAGES_AGY_PROBE') == '1':
+        return  # A /usage subprocess must not impersonate an interactive session.
     quota = obj(data.get('quota'))
     record = {}
     for bucket_id, bucket in quota.items():

@@ -615,20 +615,24 @@ def agy_statusline_provider(record):
     return {'id': 'agy', 'name': 'AGY', 'captured_at': captured, 'windows': windows, 'note': None}
 
 
+AGY_IDLE_CAP = 30 * 60
+
+
 class Antigravity:
     """Antigravity's Gemini usage, from the cheapest fresh source.
 
     While an agy session runs, its status line saves the quota (agy-statusline.json);
     that is used when it is at most `every` seconds old. Otherwise `agy -p /usage`
-    runs, at most every `every` seconds. A forced refresh always runs agy. The last
-    good answer is kept when a run fails. `every` 0 turns agy runs off, as for Claude
-    and Codex; the saved status line is then used at any age.
+    backs off between idle attempts, including failures. Only fresh session data
+    resets that delay. Forced refresh bypasses the wait. With `every` 0 even
+    a forced refresh reads only the saved status line, at any age.
     """
 
     def __init__(self, every=180, command=None, timeout=60, state=None):
         self.every, self.timeout, self.state = every, timeout, state
         self.command = list(command) if command else None
         self.checked_at = None
+        self.idle_delay = 0
         self.providers = []
         self.error = None
 
@@ -642,6 +646,7 @@ class Antigravity:
     def run(self, command):
         env = child_env(state=self.state)
         env['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
+        env['AI_USAGES_AGY_PROBE'] = '1'
         try:
             # The state directory as cwd keeps agy out of the caller's project; errors='replace'
             # turns undecodable output into a "gave no usage" note instead of an exception.
@@ -674,12 +679,22 @@ class Antigravity:
             if fresh is not None and (not self.providers or fresh['captured_at'] >= self.providers[0]['captured_at']):
                 self.providers = [fresh]
             return self.providers
-        fresh = None if force and self.every else self.from_statusline(now)
+        fresh = self.from_statusline(now)
         if fresh is not None:
+            self.idle_delay = 0
             current = self.providers[0]['captured_at'] if self.providers else None
             if current is None or fresh['captured_at'] >= current:
                 self.providers, self.error = [fresh], None
-        elif self.every and (force or self.checked_at is None or now - self.checked_at >= self.every):
+
+        # The daemon also forces its first tick. Neither that tick nor a manual
+        # refresh is evidence of session activity or another idle interval.
+        delay = max(self.every, self.idle_delay)
+        due = self.checked_at is None or now < self.checked_at or now - self.checked_at >= delay
+        if self.every and (force or (fresh is None and due)):
+            if not force:
+                self.idle_delay = max(self.every, min(2 * self.idle_delay, AGY_IDLE_CAP))
+            else:
+                self.idle_delay = delay
             self.checked_at = now
             providers, self.error = self.run(command)
             if providers:

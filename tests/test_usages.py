@@ -616,6 +616,85 @@ class AntigravityStatuslineTest(TempState):
         run = self.enterContext(mock.patch.object(agy, 'run', return_value=(collectors.agy_windows(AGY_OUTPUT), None)))
         return agy, run
 
+    def test_idle_schedule_caps_and_force_preserves_backoff(self):
+        agy, run = self.agy()
+        calls = []
+        for offset in range(0, 6301, 30):
+            count = run.call_count
+            agy.collect(NOW + offset, force=offset == 0)
+            if run.call_count > count:
+                calls.append(offset)
+        self.assertEqual(calls, [0, 180, 540, 1260, 2700, 4500, 6300])
+        agy.collect(NOW + 6310, force=True)
+        agy.collect(NOW + 8109)
+        self.assertEqual(run.call_count, 8)
+        agy.collect(NOW + 8110)
+        self.assertEqual(run.call_count, 9)
+
+    def test_backoff_is_local_to_agy_and_respects_long_intervals(self):
+        agy, run = self.agy()
+        grok = collectors.Grok(self.state, every=180, command=['fake-grok'])
+        with mock.patch.object(grok, 'run', return_value=(None, 'unavailable')) as other:
+            for offset in range(0, 901, 180):
+                agy.collect(NOW + offset)
+                grok.collect(NOW + offset)
+            self.assertEqual((run.call_count, other.call_count), (3, 6))
+
+        slow, probes = self.agy()
+        slow.every = 3600
+        for offset in (0, 1800, 3600, 5400, 7200):
+            slow.collect(NOW + offset)
+        self.assertEqual(probes.call_count, 3)
+
+    def test_active_statusline_cancels_idle_delay_then_polling_resumes(self):
+        agy, run = self.agy()
+        for offset in (0, 180, 540):
+            agy.collect(NOW + offset)
+        for offset in (570, 690, 810):
+            self.write_statusline(NOW + offset)
+            reading, = agy.collect(NOW + offset)
+            self.assertEqual(reading['captured_at'], NOW + offset)
+        agy.collect(NOW + 990)
+        self.assertEqual(run.call_count, 3)
+        agy.collect(NOW + 991)
+        agy.collect(NOW + 1171)
+        self.assertEqual(run.call_count, 5)
+
+    def test_failures_back_off_and_keep_age_or_unknown(self):
+        agy, run = self.agy()
+        run.return_value = None, 'agy failed: TimeoutExpired'
+        for offset in (0, 180, 360):
+            provider, = agy.collect(NOW + offset)
+            self.assertIn('AGY ?', notify.headline(provider, NOW + offset))
+            self.assertIn('TimeoutExpired', provider['note'])
+        self.assertEqual(run.call_count, 2)
+        run.return_value = collectors.agy_windows(AGY_OUTPUT), None
+        agy.collect(NOW + 400, force=True)
+        run.return_value = None, 'agy failed: TimeoutExpired'
+        provider, = agy.collect(NOW + 760)
+        self.assertEqual(run.call_count, 4)
+        self.assertEqual(provider['captured_at'], NOW + 400)
+        self.assertIn('(6m old)', notify.line(provider, NOW + 760))
+        self.assertIn('TimeoutExpired', provider['note'])
+
+    def test_usage_probe_cannot_publish_its_own_statusline(self):
+        hook = os.path.join(ROOT, 'src', 'ai_usages', 'agy_statusline.py')
+        payload = json.dumps({'quota': {'gemini-weekly': {'remaining_fraction': 0.5}}})
+        # Run the real hook as a child of a synthetic agy /usage process.
+        script = (f'import subprocess, sys\n'
+                  f'subprocess.run([sys.executable, "-I", "-B", {hook!r}], input={payload!r}, '
+                  f'text=True, check=True, stdout=subprocess.DEVNULL)\nprint({AGY_OUTPUT!r})')
+        agy = collectors.Antigravity(state=self.state, command=[sys.executable, '-B', '-c', script])
+        path = os.path.join(self.state, 'agy-statusline.json')
+        self.write_statusline(NOW - 600)
+        before = read(path)
+        reading, = agy.collect(NOW)
+        self.assertEqual(reading['windows'][0]['used'], 2)
+        self.assertEqual(read(path), before)
+        subprocess.run([sys.executable, '-I', '-B', hook], input=payload, text=True, check=True,
+                       stdout=subprocess.DEVNULL)
+        self.assertNotEqual(read(path), before)
+
     def test_fresh_statusline_skips_agy(self):
         self.write_statusline(NOW - 30)
         agy, run = self.agy()
