@@ -72,7 +72,9 @@ def line(provider, now):
         return f"{provider['name']}: {provider['note'] or 'no data'}"
     text = f"{provider['name']}: " + ' · '.join(window_text(w, now) for w in provider['windows'])
     captured = provider['captured_at']
-    if captured is not None and now - captured > STALE and not any('captured_at' in w for w in provider['windows']):
+    show_age = captured is not None and (now - captured > STALE or
+                                         (provider.get('id') == 'agy' and now - captured >= 60))
+    if show_age and not any('captured_at' in w for w in provider['windows']):
         text += f' ({ago(now - captured)} old)'
     if provider['note']:
         text += f" [{provider['note']}]"

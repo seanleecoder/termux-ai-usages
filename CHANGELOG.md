@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Idle Antigravity polls now back off to 30 minutes by default. Fresh session
+  readings reset the delay, and Refresh bypasses it. The bundled status line
+  ignores the collector's own probes when saving quota. Notifications and the
+  menu bar show the age of cached Antigravity readings after one minute.
+
 - The macOS LaunchAgent renderer now preserves `CODEX_HOME` and
   `CLAUDE_CONFIG_DIR` and checks that the selected Python is 3.11 or newer.
   Re-render and reload existing agents to pick up these settings.

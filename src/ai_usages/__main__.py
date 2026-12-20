@@ -1049,8 +1049,8 @@ def main(argv=None):
         loop.add_argument('--interval', type=seconds(1),
                           help=f'seconds between local checks (default {DEFAULT_INTERVAL})')
         loop.add_argument('--poll-interval', type=seconds(0),
-                          help=f'seconds between live usage reads of each CLI (default {DEFAULT_POLL_INTERVAL}; '
-                               '0 turns live reads off)')
+                          help=f'base seconds between live reads (default {DEFAULT_POLL_INTERVAL}, '
+                               '0 turns live reads off). Idle agy polls back off up to 30 minutes')
         if name == 'run':
             loop.add_argument('--launchd', action='store_true',
                               help='supervised by launchd: exit 0 for a confirmed running daemon or a '
