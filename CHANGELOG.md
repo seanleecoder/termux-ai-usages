@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Idle Antigravity polls now back off to 30 minutes by default. Fresh session
   readings reset the delay, and Refresh bypasses it. The bundled status line
