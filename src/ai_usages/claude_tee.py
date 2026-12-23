@@ -10,10 +10,11 @@ Claude pipes the session JSON on stdin. Only the numeric `rate_limits` fields ar
 saved, to <state>/claude.json, and only when at least one window has a numeric
 `used_percentage`: a new session reports no `rate_limits` until the server
 answers, and must not erase the last known values. Each window is merged with the
-saved one (`merge_window`), so an idle session redrawing older cached numbers
-cannot replace newer ones, and the file is rewritten only when a value changes. The original status line then
-receives the same stdin, in this process for a Python script (no second
-interpreter start). Saving never breaks the status line.
+saved one (`merge_saved`), so an idle session redrawing older cached numbers
+cannot replace newer ones, and the file is rewritten only when a stored field
+changes. The original status line then receives the same stdin, in this process
+for a Python script (no second interpreter start). Saving never breaks the
+status line.
 
 Standalone on purpose: `python3 -I` leaves this directory off sys.path.
 """
@@ -28,7 +29,7 @@ import sys
 import tempfile
 import time
 
-WINDOWS = ('five_hour', 'seven_day')
+WINDOWS = {'five_hour': 5 * 3600, 'seven_day': 7 * 86400}  # name: length in seconds
 SAME_WINDOW = 3600  # tolerate differences between reset times from /usage and the status line
 CACHE_LOCK_TIMEOUT = 0.1
 
@@ -57,16 +58,33 @@ def capture(data, now):
 
 
 def reading(record, name):
-    """{'used', 'resets_at', 'captured_at'} for one window of a saved record, or None without a used value."""
+    """One window of a saved record, or None without a used value.
+
+    {'used', 'resets_at', 'captured_at', 'reset_captured_at'}: usage keeps the time it was
+    first seen, so a later correction of the reset time carries its own capture time.
+    """
     if not isinstance(record, dict) or not isinstance(record.get(name), dict):
         return None
     window = record[name]
     if not known(window.get('used_percentage')):
         return None
     captured = window.get('captured_at', record.get('captured_at'))
+    captured = captured if known(captured) else None
+    corrected = window.get('reset_captured_at')
     return {'used': window['used_percentage'],
             'resets_at': window.get('resets_at') if known(window.get('resets_at')) else None,
-            'captured_at': captured if known(captured) else None}
+            'captured_at': captured,
+            'reset_captured_at': corrected if known(corrected) else captured}
+
+
+def stored(kept):
+    """The JSON fields of one window."""
+    fields = {'used_percentage': kept['used'], 'captured_at': kept['captured_at']}
+    if kept['resets_at'] is not None:
+        fields['resets_at'] = kept['resets_at']
+        if kept.get('reset_captured_at') not in (None, kept['captured_at']):
+            fields['reset_captured_at'] = kept['reset_captured_at']
+    return fields
 
 
 def merge_window(a, b):
@@ -93,25 +111,41 @@ def merge_window(a, b):
     return newer
 
 
+def merge_saved(old, new, length):
+    """merge_window for a status line reading, except that repeated usage keeps its first capture time.
+
+    A repeat proves nothing about its age, even when the other window changed. It can still
+    supply or correct the reset time.
+    """
+    if old is None or new is None:
+        return merge_window(old, new)
+    before, after, at = old['resets_at'], new['resets_at'], new['captured_at']
+    if before is None and after is not None and after <= at:
+        return old  # an idle session's numbers from a finished window
+    if old['used'] != new['used']:
+        return merge_window(old, new)
+    if after is None:
+        return old if before is None or at < before else new
+    if before is None:
+        same = (old['captured_at'] or 0) >= after - length  # seen since this window began
+    else:
+        same = abs(before - after) <= SAME_WINDOW
+    if not same:
+        return merge_window(old, new)
+    if after != before and at > (old['reset_captured_at'] or 0):
+        return dict(old, resets_at=after, reset_captured_at=at)
+    return old
+
+
 def merge(old, new):
-    """The record to save: per window, the reading merge_window keeps."""
-    merged, stamps = {}, []
-    for name in WINDOWS:
-        kept = merge_window(reading(old, name), reading(new, name))
-        if kept is None:
-            continue
-        merged[name] = {'used_percentage': kept['used'], 'captured_at': kept['captured_at']}
-        if kept['resets_at'] is not None:
-            merged[name]['resets_at'] = kept['resets_at']
-        if kept['captured_at'] is not None:
-            stamps.append(kept['captured_at'])
-    merged['captured_at'] = max(stamps, default=None)
-    return merged
-
-
-def values(record):
-    return {name: (window['used'], window['resets_at']) if window else None
-            for name in WINDOWS for window in [reading(record, name)]}
+    """The record to save: each window merged on its own."""
+    windows = {}
+    for name, length in WINDOWS.items():
+        kept = merge_saved(reading(old, name), reading(new, name), length)
+        if kept is not None:
+            windows[name] = stored(kept)
+    stamps = [w['captured_at'] for w in windows.values() if w['captured_at'] is not None]
+    return dict(windows, captured_at=max(stamps, default=None))
 
 
 def save(text, now):
@@ -146,8 +180,8 @@ def save_locked(path, record):
     except (OSError, ValueError):
         old = None
     record = merge(old, record)
-    if isinstance(old, dict) and values(record) == values(old):
-        return  # a redraw repeating (or lowering) known values: keep when they were first seen
+    if isinstance(old, dict) and all(reading(record, name) == reading(old, name) for name in WINDOWS):
+        return  # a redraw repeating (or lowering) known values
     fd, tmp = tempfile.mkstemp(prefix='.tmp-claude-', dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:

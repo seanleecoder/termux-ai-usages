@@ -24,9 +24,9 @@ import time
 
 from . import __version__
 from .agy_statusline import window_of
-from .claude_tee import SAME_WINDOW, merge_window, reading
+from .claude_tee import SAME_WINDOW, WINDOWS, known as finite, merge_window, reading
 from .notify import usage_text
-from .state import child_env, read_json
+from .state import child_env, read_json, write_json
 
 
 def known(value):
@@ -66,6 +66,7 @@ def tool(name):
 # Claude Code ---------------------------------------------------------------
 
 CLAUDE_WINDOWS = (('five_hour', '5h'), ('seven_day', '7d'))
+RESET_PRECISION = 60  # /usage prints minutes at best
 
 
 def claude(state, record=None):
@@ -145,27 +146,91 @@ def claude_usage_windows(text, now):
     return [windows[label] for label in ('5h', '7d') if label in windows]
 
 
-def merge_claude_usage(saved, live, now, live_every):
-    """Merge a window for display, using the status line's precise reset when it fits."""
+def confirms(live, saved):
+    """True when a live percentage can be the saved one: shown the same, or its decimals cut off."""
+    return usage_text(live) == usage_text(saved) or (float(live).is_integer() and 0 < saved - live < 1)
+
+
+def resolve_claude_reset(saved, live, now):
+    """`live` with the reset time that its hour-only text allows, using the status line's when it fits."""
+    hour = live.get('reset_hour')
+    if hour is None:
+        return live
+    exact = saved['resets_at'] if saved else None
+    if exact is not None and hour <= exact < hour + 3600:
+        return dict(live, resets_at=exact)
+    if exact is not None and hour - RESET_PRECISION <= exact < hour and live['captured_at'] < exact:
+        return dict(live, resets_at=exact)  # 12:59:59 reported as 1pm
+    return dict(live, resets_at=None if hour <= now < hour + 3600 else hour)
+
+
+def dropped_from(live, earlier, length):
+    """The highest usage that `earlier` readings of the live read's window showed, or None when it did not drop."""
+    at, end = live['captured_at'], live['resets_at'] if live['resets_at'] is not None else live.get('reset_hour')
+    began = (at if end is None else end) - length
+    highs = [high for r in earlier if r and began <= (r['captured_at'] or 0) <= at
+             and (r['resets_at'] is None or r['resets_at'] > at)
+             for high in (r['used'], r.get('dropped_from')) if high is not None]
+    high = max(highs, default=None)
+    return high if high is not None and high > live['used'] and not confirms(live['used'], high) else None
+
+
+def predates_drop(saved, live, length):
+    """True when a newer status line reading may be an idle session's number from before the live drop."""
+    if live.get('dropped_from') is None or saved['used'] > live['dropped_from']:
+        return False
+    at, end = live['captured_at'], live['resets_at']
+    if saved['resets_at'] is None:
+        if end is None:
+            end = at + length if live.get('reset_hour') is None else live['reset_hour'] + 3600
+        return saved['captured_at'] < end
+    if end is None:
+        return saved['resets_at'] - length <= at  # its window had begun by the live read
+    return abs(saved['resets_at'] - end) <= SAME_WINDOW
+
+
+def merge_claude_usage(saved, live, now, live_every, length):
+    """Merge a window for display, using the status line's precise reset when it fits.
+
+    A live read at least as new as the saved reading wins even when it is lower: the server
+    can lower usage before the reset. A newer saved reading may be an idle session's redraw
+    of old numbers, so after a drop it has to exceed the high from before, and otherwise it
+    goes through merge_window.
+    """
     if live is None:
         return saved
-    hour = live.get('reset_hour')
-    if hour is not None:
-        exact = saved['resets_at'] if saved else None
-        if exact is not None and hour <= exact < hour + 3600:
-            live = dict(live, resets_at=exact)
-        else:
-            live = dict(live, resets_at=None if hour <= now < hour + 3600 else hour)
-    if saved is not None:
-        saved_reset, live_reset = saved['resets_at'], live['resets_at']
-        if (saved_reset is None and live_reset is None and saved['used'] < live['used']
-                and now - live['captured_at'] < live_every):
+    live = resolve_claude_reset(saved, live, now)
+    if saved is None:
+        return live
+    at, saved_reset, live_reset = live['captured_at'], saved['resets_at'], live['resets_at']
+    if at < (saved['captured_at'] or 0):
+        if saved_reset is not None and saved_reset <= saved['captured_at']:
+            return live  # already over when it was drawn
+        if predates_drop(saved, live, length):
             return live
-        if saved_reset is not None and live_reset is not None and abs(saved_reset - live_reset) <= SAME_WINDOW:
-            if live['captured_at'] > (saved['captured_at'] or 0) and usage_text(saved['used']) == usage_text(live['used']):
-                # The fresh poll confirmed the displayed usage, even if the cached reading has finer precision.
-                return dict(merge_window(saved, live), captured_at=live['captured_at'])
-    return merge_window(saved, live)
+        if (saved_reset is None and live_reset is None and saved['used'] < live['used']
+                and now - at < live_every):
+            return live
+        return merge_window(saved, live)
+    confirmed = confirms(live['used'], saved['used'])
+    if saved_reset is None:
+        return dict(live, used=max(saved['used'], live['used'])) if confirmed else live
+    if live_reset is None:
+        # Without any reset text the saved reset still applies, unless usage dropped.
+        if live.get('reset_hour') is None and at < saved_reset and (confirmed or live['used'] >= saved['used']):
+            return dict(live, used=max(saved['used'], live['used']), resets_at=saved_reset)
+        return live
+    if abs(saved_reset - live_reset) > SAME_WINDOW:
+        return saved if live_reset <= at < saved_reset else live  # a late answer about the finished window
+    if not confirmed:
+        return live
+    # The fresh poll confirmed the displayed usage, even if the cached reading has finer precision.
+    keep = ((saved['reset_captured_at'] or 0) > at
+            or abs(saved_reset - live_reset) <= RESET_PRECISION and (saved_reset <= at) == (live_reset <= at))
+    return dict(live, used=max(saved['used'], live['used']), resets_at=saved_reset if keep else live_reset)
+
+
+LIVE_FIELDS = ('used', 'resets_at', 'reset_hour', 'captured_at', 'dropped_from')
 
 
 class Claude:
@@ -174,6 +239,7 @@ class Claude:
     Status line: claude.json, saved by claude_tee.py whenever a session redraws it.
     Live: `claude -p /usage --no-session-persistence` (no model turn, no transcript),
     at most every `live_every` seconds (always on a forced refresh); 0 turns it off.
+    The last read is kept in claude-live.json, so that a drop survives a restart.
     Claude runs with TZ=UTC so its reset times can be read without a time zone
     database, and without this process's BUN_OPTIONS, whose relative --preload
     only resolves from the directory the parent session started in.
@@ -184,6 +250,7 @@ class Claude:
         self.command = list(command) if command else None
         self.live_checked_at = None
         self.live_windows = {}
+        self.live_path = os.path.join(state, 'claude-live.json')
         self.live_error = None
 
     def command_line(self):
@@ -208,23 +275,56 @@ class Claude:
             return None, f'claude /usage gave no usage (exit {result.returncode})'
         return windows, None
 
+    def saved_live(self, now):
+        """The live windows in memory or claude-live.json, whichever is newer for each window."""
+        windows, record = dict(self.live_windows), read_json(self.live_path)
+        for _, label in CLAUDE_WINDOWS:
+            window = record.get(label) if isinstance(record, dict) else None
+            if not isinstance(window, dict) or not finite(window.get('used')) or not finite(window.get('captured_at')):
+                continue
+            window = dict({'resets_at': None}, **{key: window[key] for key in LIVE_FIELDS if finite(window.get(key))})
+            if window['captured_at'] <= now and (label not in windows
+                                                 or window['captured_at'] > windows[label]['captured_at']):
+                windows[label] = window
+        return windows
+
+    def keep_live(self, windows, record, now):
+        """Remember a successful poll, together with the high that a drop came from."""
+        self.live_windows = self.saved_live(time.time())  # `ai-usages status` may have polled meanwhile
+        for key, label in CLAUDE_WINDOWS:
+            window = next((w for w in windows if w['label'] == label and known(w['used'])), None)
+            if window is None or (self.live_windows.get(label) or {}).get('captured_at', now) > now:
+                continue
+            live = {name: window[name] for name in LIVE_FIELDS if known(window.get(name))}
+            live.update(resets_at=window['resets_at'], captured_at=now)
+            high = dropped_from(live, (self.live_windows.get(label), reading(record, key)), WINDOWS[key])
+            if high is not None:
+                live['dropped_from'] = high
+            self.live_windows[label] = live
+        try:
+            write_json(self.live_path, self.live_windows)
+        except OSError:
+            pass  # memory still has it until a restart
+
     def collect(self, now, force=False):
         """Return the merged Claude readings and their individual capture times.
 
         None when Claude Code is not installed and nothing has been saved: the tool is not used.
         """
         command = self.command_line()
+        if command is not None and self.live_every:
+            self.live_windows = self.saved_live(now)
         if command is None:
             self.live_error = None  # no CLI to poll; the status line's saved values still show
         elif self.live_every and (force or self.live_checked_at is None
                                   or now - self.live_checked_at >= self.live_every):
             self.live_checked_at = now
             windows, self.live_error = self.run(command, now)
-            for window in windows or ():
-                if known(window['used']):
-                    self.live_windows[window['label']] = dict(window, captured_at=now)
+            if windows:
+                self.keep_live(windows, read_json(os.path.join(self.state, 'claude.json')), now)
         record = read_json(os.path.join(self.state, 'claude.json'))
-        kept = {label: merge_claude_usage(reading(record, key), self.live_windows.get(label), now, self.live_every)
+        kept = {label: merge_claude_usage(reading(record, key), self.live_windows.get(label), now, self.live_every,
+                                          WINDOWS[key])
                 for key, label in CLAUDE_WINDOWS}
         if not any(kept.values()):
             if command is None and not isinstance(record, dict):
