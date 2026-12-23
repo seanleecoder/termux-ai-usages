@@ -270,6 +270,24 @@ minutes is preserved. A fresh status line resets the wait and supplies the
 reading. Without the status line installed, agy always follows the idle
 schedule. Other providers keep their own schedules.
 
+Claude usage can drop before its reset. A live read decides that: it replaces
+the older status line reading, also in `claude.json`, so the drop survives a
+restart. Status line readings carry no server time, so an idle session may
+still redraw numbers from before the drop. Until the next live read, or until
+the window resets, these rules apply:
+
+- A reading at the old high or below the current value is ignored, and a
+  single increase below the old high is held back.
+- A second, larger increase below the old high, or any value above it, counts
+  as new growth. Two idle sessions with different old numbers can look the
+  same, until the next live read corrects it.
+- With `--poll-interval 0` a drop cannot be detected, and the old high stays.
+
+Each Claude window keeps the time its percentage was first seen, so with live
+reads off or failing a steady percentage shows an age. If `/usage` prints a
+whole number less than one point below a saved reading with decimals, the two
+count as equal, which can hide a real drop of that size.
+
 **Refresh** bypasses the wait when live reads are enabled. The next wait starts
 from that attempt. Neither a manual nor a scheduled probe counts as session
 activity. A failed poll keeps the last good reading and its age with an error
@@ -300,7 +318,7 @@ them.
   nothing else from them is kept or shown. Credential files are never opened.
 - **Writes**, in `~/.local/state/ai-usages/` (directory 0700, JSON files 0600):
   `claude.json` and `agy-statusline.json` (usage numbers and reset times, for
-  agy every quota bucket's numbers), `snapshot.json` (what the notification
+  Claude also the high before a drop, for agy every quota bucket's numbers), `snapshot.json` (what the notification
   shows), `claude-hook.json` and `statuslines.json` (your original statusLine
   settings, to restore them), `run.log` (errors, which can include file
   paths). The daemon rotates `run.log` to `run.log.1` at startup or before

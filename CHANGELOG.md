@@ -3,8 +3,15 @@
 ## Unreleased
 
 - Claude usage that drops before its reset now shows on the next live poll
-  instead of staying at the old high. An idle session redrawing the old value
-  with a slightly different reset time no longer makes it look new.
+  instead of staying at the old high. The drop is also saved to `claude.json`,
+  so a restart or failed polls do not bring the old high back. Without live
+  polls, new growth after a drop shows once two increasing readings arrive.
+- Each Claude window now shows the age of its own reading: a change in one
+  window, or a redraw of the same percentage, no longer makes the other look
+  new. With live polls off, a steady percentage therefore shows an age.
+- Corrected Claude reset times are kept, a late `/usage` answer about a finished
+  window is ignored, and a percentage that `/usage` prints without its decimals
+  no longer counts as a drop.
 
 ## 0.4.0
 
