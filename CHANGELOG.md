@@ -12,6 +12,8 @@
 - Corrected Claude reset times are kept, a late `/usage` answer about a finished
   window is ignored, and a percentage that `/usage` prints without its decimals
   no longer counts as a drop.
+- The README is now a short start page. Services, status lines, macOS, sources and
+  privacy have their own pages in `docs/`.
 
 ## 0.4.0
 
