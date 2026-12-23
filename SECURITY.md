@@ -23,5 +23,5 @@ process running as the same user.
 - Codex session logs, which contain prompts, are read locally for rate-limit
   lines only. Nothing from them besides usage numbers is kept.
 
-See "Privacy and security" in the [README](README.md) for the full list of
+See [Privacy and security](docs/privacy.md) for the full list of
 what is read, written and run.
