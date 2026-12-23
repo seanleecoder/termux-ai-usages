@@ -11,7 +11,7 @@ ai-usages runs as your Termux user and trusts that user's files and the CLIs
 it finds on PATH or in `~/.local/bin`. It does not defend against another
 process running as the same user.
 
-- It runs `claude`, `codex`, `agy` and `grok` with your sign-ins, from its
+- It runs `claude`, `codex` and `agy` with your sign-ins, from its
   state directory, and `termux-notification`.
 - The Claude Code hook runs your original status line command through the
   shell, as Claude Code itself would.

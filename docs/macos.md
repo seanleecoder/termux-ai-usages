@@ -37,9 +37,7 @@ ai-usages install-statuslines
 
 The three status-line scripts (`claude_statusline.py`, `agy_statusline.py`,
 `claude_tee.py`) use only Python 3.9-compatible stdlib, so `python3 -I` works
-even when a GUI-launched session resolves `/usr/bin/python3`. Do not alias
-`/Applications/Grok Build.app/Contents/Resources/app/bin/grok-build` to `grok`:
-that is the GUI launcher, not the `grok` CLI (`grok usage --json`).
+even when a GUI-launched session resolves `/usr/bin/python3`.
 
 ## 3. Menu bar display and `launchd` supervision
 

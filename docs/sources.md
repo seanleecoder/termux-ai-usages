@@ -7,7 +7,6 @@
 | Claude Code | `claude -p /usage --no-session-persistence` every 3 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by `claude_tee.py` from the statusLine input | always |
 | Codex | `account/rateLimits/read` via `codex app-server` every 3 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
 | Antigravity | Gemini quota from the agy status line or `agy -p /usage` with idle backoff (no conversation is saved) | on a fresh status line or successful poll |
-| Grok Build | `grok usage --json` every 3 minutes: `?` with a note until a signed-in poll succeeds (signed out, failing or polling disabled), then the last reading. A failed poll's note names the cause where grok's error is recognized: `timed out`, `needs sign-in`, `rate-limited`, `network error`, `not available for this plan` or `grok-termux wrapper failed`; otherwise `failed (exit N)`. The reported plan period is shown in short form, such as `1mo` or `7d`. | on a successful poll |
 
 The daemon checks the agy status line on each local tick. Without a fresh
 reading, the default waits between live agy polls are 3, 6, 12, 24 and then
@@ -43,6 +42,6 @@ statusLine record, Codex's session logs, agy's status line), without live
 reads. If nothing at all is found, the notification says so.
 
 These are not documented, stable interfaces: the `/usage` text of `claude` and
-`agy`, the `codex app-server` JSON-RPC, `grok usage --json` and the statusLine
+`agy`, the `codex app-server` JSON-RPC and the statusLine
 inputs can change with any CLI update. A changed format shows up as `?` or a
 note such as `gave no usage`, never as a wrong 0%.

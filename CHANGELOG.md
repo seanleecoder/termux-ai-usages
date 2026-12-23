@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Grok Build support is removed: `grok` is no longer run and its usage is no longer
+  shown.
 - Claude usage that drops before its reset now shows on the next live poll
   instead of staying at the old high. Live readings are kept in the new
   `claude-live.json`, so a restart or failed polls do not bring the old high
