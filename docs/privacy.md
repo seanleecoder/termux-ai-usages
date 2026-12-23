@@ -6,10 +6,8 @@ Nothing is sent anywhere by ai-usages itself. The CLIs it runs use your
 existing sign-ins and make their own network requests, as they do when you use
 them.
 
-- **Reads:** the stdout of `claude -p /usage`, `codex app-server`,
-  `agy -p /usage` and `grok usage --json`, and the stderr of a failed
-  `grok usage` (up to 16 KiB, matched against known errors to pick a fixed
-  note; none of its text is shown or kept); the JSON that Claude Code and agy
+- **Reads:** the stdout of `claude -p /usage`, `codex app-server`
+  and `agy -p /usage`; the JSON that Claude Code and agy
   pass to their status line; and Codex's session logs
   (`~/.codex/sessions/` and `~/.codex/archived_sessions/`). Those logs contain
   your prompts: they are scanned locally for `rate_limits` lines only, and
@@ -33,7 +31,7 @@ them.
   Both backups can contain everything in the settings file, including an
   `env` block. Uninstall leaves the backups in place. If older code already
   replaced an install backup during a move, that copy cannot be reconstructed.
-- **Runs:** the four CLIs (from the state directory, never your project
+- **Runs:** the three CLIs (from the state directory, never your project
   directory), `termux-notification`, and, through the Claude hook, your
   original status line command, through the shell exactly as Claude Code would.
   The bundled status lines are run by Claude Code and agy themselves.

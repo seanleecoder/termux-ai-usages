@@ -55,7 +55,7 @@ def window_text(window, now):
 
 
 def headline(provider, now):
-    """Every window's percent in order, as in 'CC 17/12' or 'GB 12'."""
+    """Every window's percent in order, as in 'CC 17/12' or 'AGY 12'."""
     values = []
     for window in provider['windows']:
         if has_reset(window, now):
@@ -81,7 +81,7 @@ def line(provider, now):
     return text
 
 
-NONE_FOUND = ('ai-usages', 'No supported CLI found: install claude, codex, agy or grok '
+NONE_FOUND = ('ai-usages', 'No supported CLI found: install claude, codex or agy '
               '(looked on PATH and in ~/.local/bin)')
 
 

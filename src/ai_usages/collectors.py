@@ -12,14 +12,12 @@ history, paths and credentials are never read into the result.
 import datetime
 import glob
 import json
-import math
 import os
 import re
 import select
 import shutil
 import signal
 import subprocess
-import tempfile
 import time
 
 from . import __version__
@@ -809,127 +807,16 @@ class Antigravity:
         return self.providers
 
 
-# Grok Build ----------------------------------------------------------------
-
-GROK_PERIODS = {'monthly': '1mo', 'weekly': '7d', 'daily': '1d'}
-
-
-def grok_provider(data, now):
-    """Normalize the single plan window from `grok usage --json`."""
-    if not isinstance(data, dict) or data.get('status') != 'ok':
-        return None
-    used = data.get('usedPercent')
-    # Above 100 is kept as reported (overage), like the Claude and Codex readings.
-    try:
-        finite = known(used) and math.isfinite(used)
-    except OverflowError:  # an integer too large for a float
-        return None
-    if not finite or used < 0:
-        return None
-    period = data.get('period')
-    label = GROK_PERIODS.get(period, 'plan') if isinstance(period, str) else 'plan'
-    return {'id': 'grok', 'name': 'GB', 'captured_at': now,
-            'windows': [{'label': label, 'used': used, 'resets_at': iso_epoch(data.get('resetsAt'))}],
-            'note': 'partial usage data' if data.get('partialFailure') else None}
-
-
-GROK_STDERR_LIMIT = 16 * 1024
-ANSI_ESCAPE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])')
-# Fixed notes for grok's known failures, first match wins. The notification can show on the
-# lock screen, so grok's own words never reach it: they only select one of these notes.
-GROK_FAILURES = (
-    (re.compile(r"can['\u2019]t show your plan's usage here"), 'grok usage is not available for this plan'),
-    (re.compile(r'not logged in|not signed in|unauthori[sz]ed|\b401\b|grok login'),
-     'grok usage needs sign-in (exit {code}): run grok login'),
-    (re.compile(r'rate[ -]?limit|too many requests|\b429\b'), 'grok usage rate-limited (exit {code})'),
-    (re.compile(r'timed out|\btimeout\b|etimedout'), 'grok usage timed out (exit {code})'),
-    (re.compile(r'error sending request|connection (?:refused|reset)|network is unreachable|\bdns\b'
-                r'|bad gateway|\b50[23]\b'), 'grok usage network error (exit {code})'),
-)
-
-
-def bounded_text(handle, limit=GROK_STDERR_LIMIT):
-    """At most `limit` bytes of a file: all of it, or its start and its end."""
-    size = handle.seek(0, os.SEEK_END)
-    handle.seek(0)
-    if size <= limit:
-        data = handle.read()
-    else:
-        data = handle.read(limit // 2) + b'\n'
-        handle.seek(size - limit // 2)
-        data += handle.read()
-    return data.decode('utf-8', errors='replace')
-
-
-def grok_failure_note(stderr, code):
-    """A fixed note for a failed `grok usage`, chosen by what grok wrote to stderr."""
-    lines = [line.strip() for line in ANSI_ESCAPE.sub('', stderr).casefold().splitlines() if line.strip()]
-    # The grok-termux wrapper's own fatal error is its last line; earlier ones are warnings.
-    if lines and lines[-1].startswith('[grok-termux]'):
-        return f'grok-termux wrapper failed (exit {code}): run grok --termux-status'
-    text = '\n'.join(lines)
-    for pattern, note in GROK_FAILURES:
-        if pattern.search(text):
-            return note.format(code=code)
-    return f'grok usage failed (exit {code})'
-
-
-class Grok:
-    """Poll the signed-in Grok plan and keep the last good reading between polls."""
-
-    def __init__(self, state, every=180, command=None, timeout=30):
-        self.state, self.every, self.timeout = state, every, timeout
-        self.command = list(command) if command else None
-        self.checked_at = None
-        self.provider = {'id': 'grok', 'name': 'GB', 'captured_at': None, 'windows': [], 'note': 'no data yet'}
-        self.error = None
-
-    def run(self, command, now):
-        # A Grok background service can inherit stdout and stderr. Files let run()
-        # wait for the CLI alone and kill only that child on timeout or interruption.
-        # Such a service must not write to stdout, or its output would mix with the JSON.
-        try:
-            with tempfile.TemporaryFile(dir=self.state) as output, tempfile.TemporaryFile(dir=self.state) as errors:
-                result = subprocess.run(command, cwd=self.state, stdin=subprocess.DEVNULL, stdout=output,
-                                        stderr=errors, timeout=self.timeout, env=child_env(state=self.state))
-                if result.returncode != 0:
-                    return None, grok_failure_note(bounded_text(errors), result.returncode)
-                output.seek(0)
-                provider = grok_provider(json.load(output), now)
-        except subprocess.TimeoutExpired:
-            return None, 'grok usage timed out'  # killed by our own limit, so no exit status
-        except OSError as error:
-            return None, f'grok usage failed: {type(error).__name__}'
-        except (ValueError, RecursionError):
-            provider = None
-        return (provider, None) if provider is not None else (None, 'grok usage gave no plan data')
-
-    def collect(self, now, force=False):
-        command = self.command
-        if command is None:
-            executable = tool('grok')
-            if executable is None:
-                return None
-            command = [executable, 'usage', '--json']
-        if self.every and (force or self.checked_at is None or now - self.checked_at >= self.every):
-            self.checked_at = now
-            provider, self.error = self.run(command, now)
-            if provider is not None:
-                self.provider = provider
-        return dict(self.provider, note=self.error) if self.error else self.provider
-
-
 class Collector:
-    def __init__(self, state, codex_home=None, agy=None, grok=None):
+    def __init__(self, state, codex_home=None, agy=None):
         self.state = state
         self.claude = Claude(state)
         self.codex = Codex(codex_home, state=state)
         self.agy = agy or Antigravity(state=state)
-        self.grok = grok or Grok(state)
 
     def collect(self, now=None, force=False):
         """Every provider in display order, without the tools that are not installed and have no data."""
         now = time.time() if now is None else now
         providers = [self.claude.collect(now, force), self.codex.collect(now, force),
-                     *self.agy.collect(now, force), self.grok.collect(now, force)]
+                     *self.agy.collect(now, force)]
         return [provider for provider in providers if provider is not None]

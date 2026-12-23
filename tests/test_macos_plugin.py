@@ -199,7 +199,7 @@ class MacosPluginTest(unittest.TestCase):
         home = os.path.join(self.state, 'home')
         bun = os.path.join(home, '.bun', 'bin')
         nvm = os.path.join(home, '.nvm', 'versions', 'node', 'v22.0.0', 'bin')
-        for directory, name in ((bun, 'grok'), (nvm, 'codex')):
+        for directory, name in ((bun, 'claude'), (nvm, 'codex')):
             os.makedirs(directory)
             stub = os.path.join(directory, name)
             with open(stub, 'w') as handle:
@@ -210,7 +210,7 @@ class MacosPluginTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         rendered = plistlib.loads(result.stdout)
         path = rendered['EnvironmentVariables']['PATH']
-        self.assertEqual(shutil.which('grok', path=path), os.path.join(bun, 'grok'))
+        self.assertEqual(shutil.which('claude', path=path), os.path.join(bun, 'claude'))
         self.assertEqual(shutil.which('codex', path=path), os.path.join(nvm, 'codex'))
         self.assertEqual(rendered['ProgramArguments'][:4],
                          [os.path.abspath(sys.executable), '-I', '-B', os.path.join(ROOT, 'ai-usages')])

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Print the ai-usages LaunchAgent plist, rendered for this user and checkout.
 
-Run it from the login shell where claude, codex, agy and grok work. launchd does not
+Run it from the login shell where claude, codex and agy work. launchd does not
 inherit that shell's PATH, and a CLI whose directory is missing from the plist's PATH
 silently disappears from the menu bar. Re-render and reload after changing PATH,
 CODEX_HOME, CLAUDE_CONFIG_DIR or AI_USAGES_STATE. Relative paths use the current directory.

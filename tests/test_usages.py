@@ -886,15 +886,7 @@ class AntigravityStatuslineTest(TempState):
         agy.collect(NOW + 8110)
         self.assertEqual(run.call_count, 9)
 
-    def test_backoff_is_local_to_agy_and_respects_long_intervals(self):
-        agy, run = self.agy()
-        grok = collectors.Grok(self.state, every=180, command=['fake-grok'])
-        with mock.patch.object(grok, 'run', return_value=(None, 'unavailable')) as other:
-            for offset in range(0, 901, 180):
-                agy.collect(NOW + offset)
-                grok.collect(NOW + offset)
-            self.assertEqual((run.call_count, other.call_count), (3, 6))
-
+    def test_backoff_respects_long_intervals(self):
         slow, probes = self.agy()
         slow.every = 3600
         for offset in (0, 1800, 3600, 5400, 7200):
@@ -990,238 +982,6 @@ class AntigravityStatuslineTest(TempState):
         self.assertEqual(agy.collect(NOW, force=True)[0]['captured_at'], NOW - 600)
         self.assertEqual(agy.collect(NOW + 30)[0]['captured_at'], NOW - 600)
         run.assert_not_called()
-
-
-GROK_OUTPUT = {'status': 'ok', 'period': 'monthly', 'usedPercent': 12.25,
-               'resetsAt': '2026-12-19T00:00:00Z', 'plan': 'acct-secret',
-               'payAsYouGo': {'mode': 'billing-secret', 'usedCents': 125}, 'partialFailure': None}
-
-
-class GrokTest(TempState):
-    def test_normalizes_only_plan_usage(self):
-        provider = collectors.grok_provider(GROK_OUTPUT, NOW)
-        self.assertEqual(provider, {'id': 'grok', 'name': 'GB', 'captured_at': NOW, 'note': None,
-                                    'windows': [{'label': '1mo', 'used': 12.25, 'resets_at': 1797638400}]})
-
-    def test_optional_period_reset_and_partial_failure(self):
-        data = dict(GROK_OUTPUT, period='private-period', usedPercent=0, resetsAt='invalid',
-                    partialFailure={'error': 'private-detail'})
-        provider = collectors.grok_provider(data, NOW)
-        self.assertEqual(provider['windows'], [{'label': 'plan', 'used': 0, 'resets_at': None}])
-        self.assertEqual(provider['note'], 'partial usage data')
-        for period, label in (('weekly', '7d'), ('daily', '1d'), ([], 'plan'), ({}, 'plan')):
-            with self.subTest(period=period):
-                provider = collectors.grok_provider({'status': 'ok', 'period': period, 'usedPercent': 100}, NOW)
-                self.assertEqual(provider['windows'], [{'label': label, 'used': 100, 'resets_at': None}])
-        for value in (False, {}, [], ''):
-            with self.subTest(partialFailure=value):
-                self.assertIsNone(collectors.grok_provider(dict(GROK_OUTPUT, partialFailure=value), NOW)['note'])
-        # A numeric reset is not guessed as seconds or milliseconds; the reading is kept.
-        provider = collectors.grok_provider(dict(GROK_OUTPUT, resetsAt=1797638400), NOW)
-        self.assertEqual(provider['windows'], [{'label': '1mo', 'used': 12.25, 'resets_at': None}])
-
-    def test_keeps_usage_above_100_percent(self):
-        for value in (100.5, 125):
-            with self.subTest(value=value):
-                provider = collectors.grok_provider(dict(GROK_OUTPUT, usedPercent=value, resetsAt=None), NOW)
-                self.assertEqual(provider['windows'], [{'label': '1mo', 'used': value, 'resets_at': None}])
-        self.assertEqual(notify.render([provider], NOW), ('GB 125⚠', 'GB: 1mo 125%⚠'))
-
-    def test_rejects_unusable_usage(self):
-        for value in (None, True, '12', -1, float('nan'), float('inf'), float('-inf')):
-            with self.subTest(value=value):
-                self.assertIsNone(collectors.grok_provider(dict(GROK_OUTPUT, usedPercent=value), NOW))
-        for data in ([], {'status': 'ok'}, dict(GROK_OUTPUT, status='error')):
-            with self.subTest(data=data):
-                self.assertIsNone(collectors.grok_provider(data, NOW))
-
-    def test_rejects_huge_integer_used_percent(self):
-        huge = 10 ** 400  # passes known() but overflows a float
-        self.assertIsNone(collectors.grok_provider(dict(GROK_OUTPUT, usedPercent=huge), NOW))
-        stub = [sys.executable, '-I', '-B', '-c', f'print(\'{{"status": "ok", "usedPercent": {huge}}}\')']
-        grok = collectors.Grok(self.state, command=stub)
-        self.assertEqual(grok.run(stub, NOW), (None, 'grok usage gave no plan data'))
-
-    def test_omits_missing_cli_and_uses_executable_local_fallback(self):
-        executable = os.path.join(self.tmp.name, 'grok')
-        with mock.patch.dict(os.environ, {'PATH': self.state}), \
-                mock.patch.object(collectors.os.path, 'expanduser', return_value=executable):
-            grok = collectors.Grok(self.state)
-            self.assertIsNone(grok.collect(NOW, force=True))
-            with open(executable, 'w') as script:
-                script.write(f'#!{sys.executable}\nimport os, sys\n'
-                             f'assert os.path.realpath(os.getcwd()) == {os.path.realpath(self.state)!r}\n'
-                             'assert sys.argv[1:] == ["usage", "--json"]\n'
-                             'assert sys.stdin.read() == ""\n'
-                             f'print({json.dumps(GROK_OUTPUT)!r})\n')
-            os.chmod(executable, 0o600)
-            self.assertIsNone(grok.collect(NOW, force=True))
-            os.chmod(executable, 0o700)
-            self.assertEqual(grok.collect(NOW, force=True), collectors.grok_provider(GROK_OUTPUT, NOW))
-
-    def test_poll_cadence_force_and_disabled_reads(self):
-        grok = collectors.Grok(self.state, every=180, command=['fake-grok'])
-        with mock.patch.object(grok, 'run', side_effect=lambda command, now:
-                               (collectors.grok_provider(GROK_OUTPUT, now), None)) as run:
-            self.assertEqual(grok.collect(NOW)['captured_at'], NOW)
-            self.assertEqual(grok.collect(NOW + 179)['captured_at'], NOW)
-            self.assertEqual(grok.collect(NOW + 180)['captured_at'], NOW + 180)
-            self.assertEqual(grok.collect(NOW + 181, force=True)['captured_at'], NOW + 181)
-            grok.every = 0
-            self.assertEqual(grok.collect(NOW + 400, force=True)['captured_at'], NOW + 181)
-        self.assertEqual(run.call_args_list, [mock.call(['fake-grok'], NOW), mock.call(['fake-grok'], NOW + 180),
-                                             mock.call(['fake-grok'], NOW + 181)])
-
-    def test_errors_show_unknown_until_success_and_keep_last_good(self):
-        failure = (None, 'grok usage failed (exit 1)')
-        reading = collectors.grok_provider(GROK_OUTPUT, NOW + 1)
-        grok = collectors.Grok(self.state, every=1, command=['fake-grok'])
-        with mock.patch.object(grok, 'run', side_effect=[failure, (reading, None), failure, (reading, None)]):
-            title, line = notify.render([grok.collect(NOW)], NOW)
-            self.assertEqual((title, line), ('GB ?', f'GB: {failure[1]}'))
-            self.assertEqual(grok.collect(NOW + 1), reading)
-            stale = grok.collect(NOW + 1000)
-            self.assertEqual(stale, dict(reading, note=failure[1]))
-            self.assertIn('(16m old)', notify.line(stale, NOW + 1000))
-            self.assertEqual(grok.collect(NOW + 1001), reading)
-
-    def test_cli_errors_have_generic_notes(self):
-        for source, note, timeout in [('print("private-detail")', 'grok usage gave no plan data', 10),
-                                      ('raise SystemExit("private-detail")', 'grok usage failed (exit 1)', 10),
-                                      ('import time; time.sleep(10)', 'grok usage timed out', 1)]:
-            with self.subTest(note=note):
-                grok = collectors.Grok(self.state, command=[sys.executable, '-c', source], timeout=timeout)
-                provider = grok.collect(NOW)
-                self.assertEqual((provider['windows'], provider['note']), ([], note))
-
-    def test_descendant_holding_stdout_does_not_delay_read(self):
-        pid_path = os.path.join(self.state, 'stub-child.pid')
-        stub = '''import subprocess, sys
-child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])
-with open(sys.argv[1], 'w') as handle:
-    handle.write(str(child.pid))
-print(sys.argv[2])
-'''
-        grok = collectors.Grok(self.state, command=[sys.executable, '-c', stub, pid_path, json.dumps(GROK_OUTPUT)],
-                               timeout=5)
-        try:
-            self.assertEqual(grok.collect(NOW), collectors.grok_provider(GROK_OUTPUT, NOW))
-        finally:
-            try:
-                with open(pid_path) as handle:
-                    os.kill(int(handle.read()), signal.SIGTERM)
-            except (FileNotFoundError, ProcessLookupError):
-                pass
-
-
-class GrokFailureNoteTest(TempState):
-    """A failed `grok usage` gets a fixed note chosen by its stderr; the stderr itself is never shown."""
-
-    TIMED_OUT = "Error: Couldn't load usage: the operation timed out"
-
-    def failing(self, stderr, code=1):
-        return collectors.Grok(self.state, command=[
-            sys.executable, '-I', '-B', '-c',
-            'import sys; sys.stderr.buffer.write(sys.argv[1].encode("utf-8", "surrogateescape")); '
-            'sys.exit(int(sys.argv[2]))', stderr, str(code)])
-
-    def note(self, stderr, code=1):
-        provider = self.failing(stderr, code).collect(NOW)
-        self.assertEqual(provider['windows'], [])
-        return provider['note']
-
-    def test_each_category(self):
-        cases = [
-            (self.TIMED_OUT, 'grok usage timed out (exit 1)'),
-            ('Error: error sending request: ETIMEDOUT', 'grok usage timed out (exit 1)'),
-            ("`grok usage` can\u2019t show your plan's usage here yet. Run /usage inside grok instead.",
-             'grok usage is not available for this plan'),
-            ("`grok usage` can't show your plan's usage here yet.", 'grok usage is not available for this plan'),
-            ('Error: Not logged in', 'grok usage needs sign-in (exit 1): run grok login'),
-            ('You are not signed in. Run `grok login`.', 'grok usage needs sign-in (exit 1): run grok login'),
-            ('Error: HTTP 401 Unauthorized', 'grok usage needs sign-in (exit 1): run grok login'),
-            ('Error: Rate limit exceeded', 'grok usage rate-limited (exit 1)'),
-            ('Error: status 429', 'grok usage rate-limited (exit 1)'),
-            ('Error: error sending request for url', 'grok usage network error (exit 1)'),
-            ('Error: connection refused', 'grok usage network error (exit 1)'),
-            ('Error: DNS lookup failed', 'grok usage network error (exit 1)'),
-            ('Error: 502 Bad Gateway', 'grok usage network error (exit 1)'),
-            ('[grok-termux] update recovery pending (try: grok --termux-rollback)\n',
-             'grok-termux wrapper failed (exit 1): run grok --termux-status'),
-            ('Error: build 4290 failed; padns', 'grok usage failed (exit 1)'),   # whole words only
-            ('private-detail', 'grok usage failed (exit 1)'),
-            ('', 'grok usage failed (exit 1)'),
-        ]
-        for stderr, note in cases:
-            with self.subTest(stderr=stderr):
-                self.assertEqual(self.note(stderr), note)
-        self.assertEqual(self.note(self.TIMED_OUT, code=2), 'grok usage timed out (exit 2)')
-
-    def test_case_and_terminal_escapes_do_not_hide_the_message(self):
-        for stderr in ('\x1b[1;31mERROR\x1b[0m: THE OPERATION TIMED OUT\n',
-                       '\x1b]0;title\x07Error: \x1b[33mtimed\x1b[0m out', 'Error: Timed Out\r\n'):
-            with self.subTest(stderr=stderr):
-                self.assertEqual(self.note(stderr), 'grok usage timed out (exit 1)')
-
-    def test_wrapper_warning_before_a_grok_error_is_not_the_cause(self):
-        stderr = '[grok-termux] warning: deno in /x not patched (workflows will not start)\n' + self.TIMED_OUT + '\n'
-        self.assertEqual(self.note(stderr), 'grok usage timed out (exit 1)')
-
-    def test_stderr_text_never_reaches_the_note(self):
-        for stderr in ('Error: private-detail timed out', 'private-detail\n[grok-termux] private-detail'):
-            with self.subTest(stderr=stderr):
-                self.assertNotIn('private', self.note(stderr))
-
-    def test_large_stderr_is_read_at_both_ends_only(self):
-        dump = 'x' * 40000 + '\n'
-        self.assertEqual(self.note(self.TIMED_OUT + '\n' + dump), 'grok usage timed out (exit 1)')
-        self.assertEqual(self.note(dump + self.TIMED_OUT + '\n'), 'grok usage timed out (exit 1)')
-        self.assertEqual(self.note(dump + self.TIMED_OUT + '\n' + dump), 'grok usage failed (exit 1)')
-
-    def test_bounded_text(self):
-        with tempfile.TemporaryFile() as handle:
-            handle.write(b'abc\xff')
-            self.assertEqual(collectors.bounded_text(handle), 'abc\ufffd')
-            handle.seek(0)
-            handle.truncate()
-            handle.write(b'a' * 10 + b'b' * 10)
-            self.assertEqual(collectors.bounded_text(handle, limit=8), 'aaaa\nbbbb')
-
-    def test_notification_shows_the_note_with_and_without_a_reading(self):
-        note = 'grok usage timed out (exit 1)'
-        self.assertEqual(notify.render([self.failing(self.TIMED_OUT).collect(NOW)], NOW), ('GB ?', f'GB: {note}'))
-        grok = collectors.Grok(self.state, every=1, command=['fake-grok'])
-        with mock.patch.object(grok, 'run', side_effect=[(collectors.grok_provider(GROK_OUTPUT, NOW), None),
-                                                         (None, note)]):
-            grok.collect(NOW)
-            self.assertTrue(notify.line(grok.collect(NOW + 1), NOW + 1).endswith(f'[{note}]'))
-
-    def test_stderr_noise_on_success_is_ignored(self):
-        grok = collectors.Grok(self.state, command=[
-            sys.executable, '-I', '-B', '-c',
-            'import sys; sys.stderr.write("Error: timed out\\n"); print(sys.argv[1])', json.dumps(GROK_OUTPUT)])
-        self.assertEqual(grok.collect(NOW), collectors.grok_provider(GROK_OUTPUT, NOW))
-
-    def test_descendant_holding_stderr_does_not_delay_a_failure(self):
-        pid_path = os.path.join(self.state, 'stub-child.pid')
-        stub = '''import subprocess, sys
-child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])
-with open(sys.argv[1], 'w') as handle:
-    handle.write(str(child.pid))
-sys.stderr.write("Error: Couldn't load usage: the operation timed out\\n")
-sys.exit(1)
-'''
-        grok = collectors.Grok(self.state, command=[sys.executable, '-c', stub, pid_path], timeout=5)
-        try:
-            start = time.monotonic()
-            self.assertEqual(grok.collect(NOW)['note'], 'grok usage timed out (exit 1)')
-            self.assertLess(time.monotonic() - start, 4)
-        finally:
-            try:
-                with open(pid_path) as handle:
-                    os.kill(int(handle.read()), signal.SIGTERM)
-            except (FileNotFoundError, ProcessLookupError):
-                pass
 
 
 class MissingCliTest(TempState):
@@ -1457,24 +1217,23 @@ class RunLoopTest(TempState):
             code = cli.cmd_run(argparse.Namespace(interval=30, poll_interval=poll_interval))
         return code, mocks, err.getvalue()
 
-    def test_grok_uses_poll_interval_and_is_posted_and_saved(self):
-        grok = collectors.Grok(self.state, command=[sys.executable, '-c', f'print({json.dumps(GROK_OUTPUT)!r})'])
-        agy = {'id': 'agy', 'name': 'AGY', 'captured_at': None, 'windows': [], 'note': None}
-        codex = dict(agy, id='codex', name='CX')
-        collector = collectors.Collector(self.state, grok=grok)
+    def test_poll_interval_reaches_every_tool_and_usage_is_posted_and_saved(self):
+        agy = {'id': 'agy', 'name': 'AGY', 'captured_at': NOW, 'note': None,
+               'windows': [{'label': '7d', 'used': 12.25, 'resets_at': NOW + 5 * 86400}]}
+        codex = {'id': 'codex', 'name': 'CX', 'captured_at': None, 'windows': [], 'note': None}
+        collector = collectors.Collector(self.state)
         self.enterContext(mock.patch.object(collector.claude, 'collect', return_value=self.PROVIDERS[0]))
         self.enterContext(mock.patch.object(collector.codex, 'collect', return_value=codex))
         self.enterContext(mock.patch.object(collector.agy, 'collect', return_value=[agy]))
         code, mocks, _ = self.run_loop(1, collector=collector, poll_interval=73)
-        self.assertEqual((code, grok.every), (0, 73))
+        self.assertEqual(code, 0)
+        self.assertEqual((collector.claude.live_every, collector.codex.live_every, collector.agy.every), (73, 73, 73))
         mocks['post'].assert_called_once()
         title, content = mocks['post'].call_args.args
-        self.assertEqual(title, 'CC 10 · CX ? · AGY ? · GB 12')
-        self.assertRegex(content.splitlines()[-1], r'^GB: 1mo 12% ↻\d+d$')
+        self.assertEqual(title, 'CC 10 · CX ? · AGY 12')
+        self.assertRegex(content.splitlines()[-1], r'^AGY: 7d 12% ↻\d+d$')
         snapshot = read_json(os.path.join(self.state, 'snapshot.json'))
-        self.assertEqual(snapshot['providers'], [self.PROVIDERS[0], codex, agy,
-                                                 collectors.grok_provider(GROK_OUTPUT, NOW)])
-        self.assertNotIn('secret', json.dumps(snapshot))
+        self.assertEqual(snapshot['providers'], [self.PROVIDERS[0], codex, agy])
 
     def test_failed_post_is_retried(self):
         code, mocks, _ = self.run_loop(3, post=[False, True, True])

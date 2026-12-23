@@ -1,14 +1,13 @@
 # ai-usages
 
-Live Claude Code, Codex, Antigravity and Grok Build plan usage in an ongoing Android
+Live Claude Code, Codex and Antigravity plan usage in an ongoing Android
 notification, from Termux. Python standard library only.
 
 ```
-CC 34/61 · CX –/27 · AGY 2/0 · GB 12
+CC 34/61 · CX –/27 · AGY 2/0
 CC: 5h 34% ↻2h10m · 7d 61% ↻3d
 CX: 5h reset · 7d 27% ↻3d (2d old)
 AGY: 5h 2% ↻3h11m · 7d 0% ↻6d
-GB: 1mo 12% ↻12d
 ```
 
 Every number is the percent **used**. `?` means unknown (never shown as 0%),
@@ -19,7 +18,7 @@ showing it beside the affected window. In the title, `–` is a window
 that has reset and `⚠` marks a window at 80% or more (also in the lines).
 
 This is an unofficial tool, not affiliated with or endorsed by Anthropic,
-OpenAI, Google or xAI. Claude Code, Codex, Antigravity, Gemini and Grok are
+OpenAI or Google. Claude Code, Codex, Antigravity and Gemini are
 trademarks of their owners.
 
 ## Requirements
@@ -28,7 +27,7 @@ trademarks of their owners.
   both from the same source (for example both from F-Droid): apps from
   different sources are signed differently and cannot talk to each other. Allow notifications for Termux:API (Android 13 and later ask).
 - `pkg install python termux-api git`. Python 3.11 or later.
-- Any of the CLIs you use, signed in: `claude`, `codex`, `agy`, `grok`. Each
+- Any of the CLIs you use, signed in: `claude`, `codex`, `agy`. Each
   one is optional: a tool that is not installed and has left no data is not
   shown. They are looked for on PATH, then in `~/.local/bin`.
 
@@ -119,12 +118,9 @@ saving usage data.
 - No notification: check that `termux-notification --content test` shows one.
   If it hangs, Termux:API is missing, from another source than Termux, or not
   allowed to post notifications.
-- A tool is missing: run `command -v claude codex agy grok` in the shell that
+- A tool is missing: run `command -v claude codex agy` in the shell that
   starts ai-usages (for boot, that is the PATH in the boot script; for a
   supervised notifier, the PATH in its service `run` script).
-- `grok usage timed out` or `network error`: run `grok usage --json` yourself
-  to see grok's message. With grok-termux, its `~/.grok/termux/proxy.log`
-  shows which addresses could not be reached.
 
 ## Tests
 
