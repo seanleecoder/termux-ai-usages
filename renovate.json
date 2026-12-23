@@ -2,6 +2,18 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
-    "helpers:pinGitHubActionDigestsToSemver"
+    "helpers:pinGitHubActionDigestsToSemver",
+    "schedule:weekly"
+  ],
+  "updateNotScheduled": false,
+  "osvVulnerabilityAlerts": true,
+  "packageRules": [
+    {
+      "description": "One weekly pull request; majors get their own. Vulnerability fixes skip the group and schedule.",
+      "matchPackageNames": [
+        "*"
+      ],
+      "groupName": "weekly dependency updates"
+    }
   ]
 }
