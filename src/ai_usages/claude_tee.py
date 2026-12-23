@@ -16,11 +16,6 @@ changes. The original status line then receives the same stdin, in this process
 for a Python script (no second interpreter start). Saving never breaks the
 status line.
 
-The notifier also writes the file, through `update`, when a live read shows that
-usage dropped before its reset. Such a window carries a guard: `dropped_from`,
-the highest percentage seen before the drop, `guard_until`, when the guard ends
-at the latest, and possibly `pending`, an increase waiting for a second one.
-
 Standalone on purpose: `python3 -I` leaves this directory off sys.path.
 """
 import fcntl
@@ -34,9 +29,8 @@ import sys
 import tempfile
 import time
 
-WINDOWS = ('five_hour', 'seven_day')
+WINDOWS = {'five_hour': 5 * 3600, 'seven_day': 7 * 86400}  # name: length in seconds
 SAME_WINDOW = 3600  # tolerate differences between reset times from /usage and the status line
-RESET_JITTER = 60  # a reset time moving by more than this is a correction, not noise between sessions
 CACHE_LOCK_TIMEOUT = 0.1
 
 
@@ -83,28 +77,13 @@ def reading(record, name):
             'reset_captured_at': corrected if known(corrected) else captured}
 
 
-def guard_of(record, name):
-    """{'dropped_from', 'until', 'pending', 'pending_at'} of a window that dropped before its reset, or None."""
-    window = record.get(name) if isinstance(record, dict) else None
-    if not isinstance(window, dict) or not known(window.get('dropped_from')) or not known(window.get('guard_until')):
-        return None
-    pending = known(window.get('pending')) and known(window.get('pending_at'))
-    return {'dropped_from': window['dropped_from'], 'until': window['guard_until'],
-            'pending': window['pending'] if pending else None,
-            'pending_at': window['pending_at'] if pending else None}
-
-
-def stored(kept, guard=None):
-    """The JSON fields of one window. Optional ones are left out when they say nothing."""
+def stored(kept):
+    """The JSON fields of one window."""
     fields = {'used_percentage': kept['used'], 'captured_at': kept['captured_at']}
     if kept['resets_at'] is not None:
         fields['resets_at'] = kept['resets_at']
         if kept.get('reset_captured_at') not in (None, kept['captured_at']):
             fields['reset_captured_at'] = kept['reset_captured_at']
-    if guard:
-        fields.update(dropped_from=guard['dropped_from'], guard_until=guard['until'])
-        if guard['pending'] is not None:
-            fields.update(pending=guard['pending'], pending_at=guard['pending_at'])
     return fields
 
 
@@ -132,81 +111,41 @@ def merge_window(a, b):
     return newer
 
 
-def reset_moved(old_reset, new_reset, at):
-    """True when a reset time changed by more than jitter, or to the other side of `at`."""
-    return abs(old_reset - new_reset) > RESET_JITTER or (old_reset <= at) != (new_reset <= at)
-
-
-def merge_saved(old, new):
+def merge_saved(old, new, length):
     """merge_window for a status line reading, except that repeated usage keeps its first capture time.
 
     A repeat proves nothing about its age, even when the other window changed. It can still
-    correct the reset time.
+    supply or correct the reset time.
     """
-    if old is None or new is None or old['used'] != new['used']:
+    if old is None or new is None:
         return merge_window(old, new)
     before, after, at = old['resets_at'], new['resets_at'], new['captured_at']
+    if before is None and after is not None and after <= at:
+        return old  # an idle session's numbers from a finished window
+    if old['used'] != new['used']:
+        return merge_window(old, new)
     if after is None:
         return old if before is None or at < before else new
-    if before is None or abs(before - after) > SAME_WINDOW:
+    if before is None:
+        same = (old['captured_at'] or 0) >= after - length  # seen since this window began
+    else:
+        same = abs(before - after) <= SAME_WINDOW
+    if not same:
         return merge_window(old, new)
-    if at > (old['reset_captured_at'] or 0) and reset_moved(before, after, at):
+    if after != before and at > (old['reset_captured_at'] or 0):
         return dict(old, resets_at=after, reset_captured_at=at)
     return old
-
-
-def merge_guarded(old, guard, new):
-    """(reading, guard) after a status line reading of a window that dropped before its reset.
-
-    Idle sessions still redraw numbers from before the drop. Only a value above that high, or
-    two different increases in a row below it, is taken as growth.
-    """
-    at, used = new['captured_at'], new['used']
-    reset = old['resets_at'] if old['resets_at'] is not None else guard['until']
-    if at >= guard['until'] or (new['resets_at'] is not None and new['resets_at'] - reset > SAME_WINDOW):
-        return merge_saved(old, new), None
-    if at <= (old['captured_at'] or 0) or used < old['used'] or used == guard['dropped_from'] or (
-            old['resets_at'] is not None and new['resets_at'] is not None
-            and old['resets_at'] - new['resets_at'] > SAME_WINDOW):
-        return old, guard
-    if used == old['used']:
-        kept = merge_saved(old, new)
-        return kept, guard if kept['resets_at'] is None else dict(guard, until=kept['resets_at'])
-    grown = dict(new, resets_at=new['resets_at'] if new['resets_at'] is not None else old['resets_at'])
-    if used > guard['dropped_from']:
-        return grown, None
-    pending = guard['pending']
-    if pending is not None and (at < guard['pending_at'] or used == pending):
-        return old, guard
-    if pending is None or used < pending:
-        return old, dict(guard, pending=used, pending_at=at)
-    return grown, None
-
-
-def with_stamp(windows):
-    """The record of these stored windows, stamped with the newest capture time."""
-    stamps = [w['captured_at'] for w in windows.values() if w['captured_at'] is not None]
-    return dict(windows, captured_at=max(stamps, default=None))
-
-
-def clean(record):
-    """A saved record reduced to the fields this version knows."""
-    return with_stamp({name: stored(reading(record, name), guard_of(record, name))
-                       for name in WINDOWS if reading(record, name)})
 
 
 def merge(old, new):
     """The record to save: each window merged on its own."""
     windows = {}
-    for name in WINDOWS:
-        before, after, guard = reading(old, name), reading(new, name), guard_of(old, name)
-        if before is not None and after is not None and guard is not None:
-            kept, guard = merge_guarded(before, guard, after)
-        else:
-            kept = merge_saved(before, after)
+    for name, length in WINDOWS.items():
+        kept = merge_saved(reading(old, name), reading(new, name), length)
         if kept is not None:
-            windows[name] = stored(kept, guard)
-    return with_stamp(windows)
+            windows[name] = stored(kept)
+    stamps = [w['captured_at'] for w in windows.values() if w['captured_at'] is not None]
+    return dict(windows, captured_at=max(stamps, default=None))
 
 
 def save(text, now):
@@ -220,14 +159,6 @@ def save(text, now):
     if not os.path.isabs(directory):  # a session's cwd may differ from the notifier's
         return
     os.makedirs(directory, mode=0o700, exist_ok=True)
-    update(directory, lambda old: merge(old, record))
-
-
-def update(directory, change):
-    """Replace claude.json with `change(saved record)` under its lock.
-
-    Nothing is written when `change` returns None or the same fields, or when the lock stays busy.
-    """
     with open(os.path.join(directory, 'claude.lock'), 'a') as lock:
         deadline = time.monotonic() + CACHE_LOCK_TIMEOUT
         while True:
@@ -239,18 +170,18 @@ def update(directory, change):
                 if left <= 0:
                     return
                 time.sleep(min(0.01, left))
-        update_locked(os.path.join(directory, 'claude.json'), change)
+        save_locked(os.path.join(directory, 'claude.json'), record)
 
 
-def update_locked(path, change):
+def save_locked(path, record):
     try:
         with open(path, encoding='utf-8') as handle:
             old = json.load(handle)
     except (OSError, ValueError):
         old = None
-    record = change(old)
-    if record is None or (isinstance(old, dict) and record == clean(old)):
-        return
+    record = merge(old, record)
+    if isinstance(old, dict) and all(reading(record, name) == reading(old, name) for name in WINDOWS):
+        return  # a redraw repeating (or lowering) known values
     fd, tmp = tempfile.mkstemp(prefix='.tmp-claude-', dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
