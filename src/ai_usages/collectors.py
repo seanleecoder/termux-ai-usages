@@ -146,7 +146,12 @@ def claude_usage_windows(text, now):
 
 
 def merge_claude_usage(saved, live, now, live_every):
-    """Merge a window for display, using the status line's precise reset when it fits."""
+    """Merge a window for display, using the status line's precise reset when it fits.
+
+    A live read at least as new as the saved reading wins even when it is lower: the server
+    can lower usage before the reset. A newer saved reading may be an idle session's redraw
+    of old numbers, so it goes through merge_window.
+    """
     if live is None:
         return saved
     hour = live.get('reset_hour')
@@ -156,15 +161,21 @@ def merge_claude_usage(saved, live, now, live_every):
             live = dict(live, resets_at=exact)
         else:
             live = dict(live, resets_at=None if hour <= now < hour + 3600 else hour)
-    if saved is not None:
-        saved_reset, live_reset = saved['resets_at'], live['resets_at']
-        if (saved_reset is None and live_reset is None and saved['used'] < live['used']
-                and now - live['captured_at'] < live_every):
-            return live
-        if saved_reset is not None and live_reset is not None and abs(saved_reset - live_reset) <= SAME_WINDOW:
-            if live['captured_at'] > (saved['captured_at'] or 0) and usage_text(saved['used']) == usage_text(live['used']):
-                # The fresh poll confirmed the displayed usage, even if the cached reading has finer precision.
-                return dict(merge_window(saved, live), captured_at=live['captured_at'])
+    if saved is None:
+        return live
+    saved_reset, live_reset = saved['resets_at'], live['resets_at']
+    if live['captured_at'] >= (saved['captured_at'] or 0):
+        if (saved_reset is not None and live_reset is not None and abs(saved_reset - live_reset) <= SAME_WINDOW
+                and usage_text(saved['used']) == usage_text(live['used'])):
+            # The fresh poll confirmed the displayed usage, even if the cached reading has finer precision.
+            return dict(merge_window(saved, live), captured_at=live['captured_at'])
+        if (live_reset is None and hour is None and saved_reset is not None
+                and live['captured_at'] < saved_reset and live['used'] >= saved['used']):
+            return dict(live, resets_at=saved_reset)
+        return live
+    if (saved_reset is None and live_reset is None and saved['used'] < live['used']
+            and now - live['captured_at'] < live_every):
+        return live
     return merge_window(saved, live)
 
 

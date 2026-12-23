@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Claude usage that drops before its reset now shows on the next live poll
+  instead of staying at the old high. An idle session redrawing the old value
+  with a slightly different reset time no longer makes it look new.
+
 ## 0.4.0
 
 - Idle Antigravity polls now back off to 30 minutes by default. Fresh session

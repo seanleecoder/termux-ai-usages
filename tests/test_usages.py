@@ -128,6 +128,27 @@ class ClaudeTeeTest(TempState):
         claude_tee.save(self.limits(2, NOW + 600 + 5 * 3600), NOW + 700)  # the next window
         self.assertEqual(read_json(path)['five_hour']['used_percentage'], 2)
 
+    def test_equal_redraw_with_jittered_reset_does_not_rewrite(self):
+        path = os.path.join(self.state, 'claude.json')
+        claude_tee.save(self.limits(30, None), NOW)
+        claude_tee.save(self.limits(30, NOW + 600), NOW + 10)  # the reset became known
+        saved = read_json(path)
+        self.assertEqual(saved['five_hour'], {'used_percentage': 30, 'resets_at': NOW + 600, 'captured_at': NOW + 10})
+        for jitter in (1, -1, 60):
+            with self.subTest(jitter=jitter):
+                claude_tee.save(self.limits(30, NOW + 600 + jitter), NOW + 90)
+                self.assertEqual(read_json(path), saved)
+
+    def test_growth_in_one_window_refreshes_the_unchanged_one(self):
+        def both(five_hour):
+            return json.dumps({'rate_limits': {
+                'five_hour': {'used_percentage': five_hour, 'resets_at': NOW + 9000},
+                'seven_day': {'used_percentage': 61, 'resets_at': NOW + 86400}}})
+        claude_tee.save(both(10), NOW)
+        claude_tee.save(both(20), NOW + 7200)
+        weekly = read_json(os.path.join(self.state, 'claude.json'))['seven_day']
+        self.assertEqual((weekly['used_percentage'], weekly['captured_at']), (61, NOW + 7200))
+
     def test_merge_window_rules(self):
         def r(used, resets_at, captured_at):
             return {'used': used, 'resets_at': resets_at, 'captured_at': captured_at}
@@ -371,6 +392,52 @@ class ClaudeLiveTest(TempState):
             self.assertEqual([w['captured_at'] for w in provider['windows']], [NOW + 60, NOW + 60])
             provider = live.collect(NOW + 120, force=True)
             self.assertEqual([w['captured_at'] for w in provider['windows']], [NOW + 120, NOW + 60])
+
+    def save_weekly(self, used, resets_at, now):
+        claude_tee.save(json.dumps({'rate_limits': {'seven_day': {'used_percentage': used, 'resets_at': resets_at}}}), now)
+
+    def weekly(self, provider):
+        window = next(w for w in provider['windows'] if w['label'] == '7d')
+        return window['used'], window['resets_at'], window['captured_at']
+
+    def test_newer_live_drop_beats_older_statusline(self):
+        now = collectors.iso_epoch('2026-12-22T19:52:00Z')
+        reset = collectors.iso_epoch('2026-12-24T13:00:00Z')
+        path = os.path.join(self.state, 'claude.json')
+        self.save_weekly(100, reset, now - 8000)
+        with open(path, 'rb') as handle:
+            before = handle.read()
+        live = collectors.Claude(self.state, command=self.fake_claude(
+            'Current week (all models): 8% used · day 6 of 7 · resets Dec 24, 1pm (UTC)'))
+        provider = live.collect(now)
+        self.assertEqual(self.weekly(provider), (8, reset, now))
+        self.assertNotIn('old)', notify.line(provider, now))
+        with open(path, 'rb') as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_idle_redraws_and_failed_poll_keep_the_live_drop(self):
+        reset = NOW + 86400
+        self.save_weekly(100, reset, NOW - 8000)
+        live = collectors.Claude(self.state, command=['fake-claude'])
+        with mock.patch.object(live, 'run', side_effect=[
+                ([{'label': '7d', 'used': 8, 'resets_at': reset}], None), (None, 'live read failed')]):
+            live.collect(NOW)
+            for used, resets_at in ((100, reset), (100, reset + 1), (50, reset)):
+                with self.subTest(used=used, resets_at=resets_at):
+                    self.save_weekly(used, resets_at, NOW + 30)
+                    self.assertEqual(self.weekly(live.collect(NOW + 31)), (8, reset, NOW))
+            provider = live.collect(NOW + live.live_every)
+            self.assertEqual((self.weekly(provider), provider['note']), ((8, reset, NOW), 'live read failed'))
+
+    def test_newer_live_read_decides_the_reset(self):
+        reset = NOW + 86400
+        self.save_weekly(40, reset, NOW - 60)
+        for used, resets_at, expected in ((8, None, None), (45, None, reset), (8, reset - 7200, reset - 7200)):
+            with self.subTest(used=used, resets_at=resets_at):
+                live = collectors.Claude(self.state, command=['fake-claude'])
+                with mock.patch.object(live, 'run', return_value=(
+                        [{'label': '7d', 'used': used, 'resets_at': resets_at}], None)):
+                    self.assertEqual(self.weekly(live.collect(NOW)), (used, expected, NOW))
 
     def test_live_failure_keeps_statusline_with_note(self):
         claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 20}}}), NOW)

@@ -109,9 +109,13 @@ def merge(old, new):
     return merged
 
 
-def values(record):
-    return {name: (window['used'], window['resets_at']) if window else None
-            for name in WINDOWS for window in [reading(record, name)]}
+def repeats(old, new):
+    """True when two readings show the same usage of the same window (its reset time may jitter between sessions)."""
+    if old is None or new is None:
+        return old is new
+    a, b = old['resets_at'], new['resets_at']
+    same_window = a == b if a is None or b is None else abs(a - b) <= SAME_WINDOW
+    return old['used'] == new['used'] and same_window
 
 
 def save(text, now):
@@ -146,7 +150,7 @@ def save_locked(path, record):
     except (OSError, ValueError):
         old = None
     record = merge(old, record)
-    if isinstance(old, dict) and values(record) == values(old):
+    if isinstance(old, dict) and all(repeats(reading(old, name), reading(record, name)) for name in WINDOWS):
         return  # a redraw repeating (or lowering) known values: keep when they were first seen
     fd, tmp = tempfile.mkstemp(prefix='.tmp-claude-', dir=os.path.dirname(path))
     try:
