@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Breaking:** `install-claude-hook` and `uninstall-claude-hook` are removed. Run
+  `uninstall-claude-hook` with 0.4.0 before you upgrade, then use the bundled line
+  (`install-statuslines`) or your own. Without the bundled line, Claude usage comes
+  from `claude -p /usage`.
 - Grok Build support is removed: `grok` is no longer run and its usage is no longer
   shown.
 - Claude usage that drops before its reset now shows on the next live poll

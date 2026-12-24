@@ -42,7 +42,6 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && . ~/.bashrc
 
 ai-usages status                # print once
 ai-usages install-statuslines   # optional: matching status lines for Claude, agy and Codex
-ai-usages install-claude-hook   # optional, instead for Claude: keep your own status line, save its usage
 ai-usages start                 # background loop; the log is in ~/.local/state/ai-usages/run.log
 ai-usages stop
 ```
@@ -62,15 +61,14 @@ Set Termux's battery usage to Unrestricted so Android does not stop it.
 Before upgrading or moving a checkout with a running notifier, stop it with
 that checkout's `ai-usages stop` or, for a supervised notifier, `sv down ai-usages`.
 If you move a supervised checkout, update the path in its `run` script before
-starting it again. For hooks set up before this release, follow
-[Moving an older checkout](docs/status-lines.md#moving-an-older-checkout) before moving.
+starting it again. After moving any checkout, run `ai-usages install-statuslines`
+from the new one.
 
 ## Documentation
 
 - [Running in the background](docs/services.md): a supervised Termux service, a
   private D-Bus session, and starting at boot.
-- [Status lines](docs/status-lines.md): what each one shows, keeping your own
-  Claude Code status line, and moving a checkout.
+- [Status lines](docs/status-lines.md): what each one shows, and moving a checkout.
 - [macOS](docs/macos.md): a menu bar display instead of the notification.
 - [Where the numbers come from](docs/sources.md): the source of each reading, how
   often it is polled, and what stale or unknown values mean.
@@ -82,8 +80,7 @@ starting it again. For hooks set up before this release, follow
 `ai-usages install-statuslines` gives Claude Code and agy the same line,
 `dir · 5h 34% · 7d 61% ↻3d · ctx 42%`, and sets Codex's built-in items to the same
 order. It leaves an existing custom status line alone, and
-`ai-usages uninstall-statuslines` restores what it changed. To keep your own Claude Code line and
-still save its usage, run `ai-usages install-claude-hook` instead. See
+`ai-usages uninstall-statuslines` restores what it changed. See
 [Status lines](docs/status-lines.md).
 
 ## Privacy and security
@@ -104,10 +101,9 @@ usage lines only. The notification can be visible on the lock screen. See the
 | `CODEX_HOME` | `~/.codex` | Codex's sessions and config, as Codex uses it |
 
 Set the same absolute `AI_USAGES_STATE` path in the environment of ai-usages,
-Claude, and agy if you override the default and use the hooks. The CLI
-resolves relative state paths from its invocation directory. A standalone
-hook still displays its status line with a relative override and skips
-saving usage data.
+Claude, and agy if you override the default and use the status lines. The CLI
+resolves relative state paths from its invocation directory. With a relative
+override the status lines still show, but save no usage.
 
 ## Troubleshooting
 
@@ -128,10 +124,8 @@ saving usage data.
 python3 -B -m unittest discover -s tests
 ```
 
-One test compares the wrapped Claude statusLine byte for byte with a real
-statusline script, and another checks that agy's line matches Claude's. Both
-use the bundled `claude_statusline.py`, or the script that
-`AI_USAGES_CLAUDE_STATUSLINE` names.
+One test checks that agy's line matches Claude's. It uses the bundled
+`claude_statusline.py`, or the script that `AI_USAGES_CLAUDE_STATUSLINE` names.
 
 ## License
 

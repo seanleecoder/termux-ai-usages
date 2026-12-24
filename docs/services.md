@@ -14,7 +14,7 @@ status, and foreground errors in `$PREFIX/var/log/sv/ai-usages/current`.
 In a Termux shell with the service supervisor running, prepare a disabled
 service. Adjust the checkout path, the absolute state path, and the CLI paths
 in `run` to match your setup. Add any custom provider config paths and poll
-options there too. The Claude and agy status lines and the Claude hook read
+options there too. The Claude and agy status lines read
 `AI_USAGES_STATE` from their own environment, so if you change the state path,
 set the same absolute path there too (see [Configuration](../README.md#configuration)).
 

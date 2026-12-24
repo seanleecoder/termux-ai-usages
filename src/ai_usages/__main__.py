@@ -3,8 +3,6 @@
     ai-usages status                 print the current usage once
     ai-usages run                    keep the notification updated (foreground)
     ai-usages start | stop           run it in the background | stop it
-    ai-usages install-claude-hook    save Claude usage from its statusLine (reversible)
-    ai-usages uninstall-claude-hook  restore the original statusLine
     ai-usages install-statuslines    Claude: bundled status line; agy: same format; Codex: same item order
     ai-usages uninstall-statuslines  restore all three
 """
@@ -31,7 +29,6 @@ from .collectors import CODEX_EXIT_TIMEOUT, Collector
 from .state import child_env, read_json, state_dir, write_json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TEE = os.path.join(HERE, 'claude_tee.py')
 AGY_STATUSLINE = os.path.join(HERE, 'agy_statusline.py')
 CLAUDE_STATUSLINE = os.path.join(HERE, 'claude_statusline.py')
 ENTRY = os.path.join(os.path.dirname(os.path.dirname(HERE)), 'ai-usages')
@@ -441,29 +438,11 @@ def cmd_stop(args):
     return 0
 
 
-# Claude statusLine hook ------------------------------------------------------
+# Settings files ---------------------------------------------------------------
 
 def claude_settings():
     base = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
     return os.path.join(base, 'settings.json')
-
-
-# Run in-process only what already runs isolated (`python3 -I`, optionally -B) from a plain path;
-# anything else keeps its own interpreter, flags, sys.path and site-packages via --command.
-SCRIPT = re.compile(r'^python3((?: -[IB]+)+) ([\w./+-]+\.py)$')
-
-
-def wrapped_command(original):
-    """The statusLine command that runs the tee in front of `original` (a statusLine dict or None)."""
-    command = original.get('command') if isinstance(original, dict) else None
-    tee = f'python3 -I {shlex.quote(TEE)}'
-    if not isinstance(command, str) or not command.strip():
-        return f'{tee} --none'
-    match = SCRIPT.match(command.strip())
-    if match and 'I' in match.group(1):
-        flags = '-IB' if 'B' in match.group(1) else '-I'
-        return f'python3 {flags} {shlex.quote(TEE)} --script {match.group(2)}'
-    return f'{tee} --command {shlex.quote(command)}'
 
 
 def write_settings(path, settings):
@@ -471,14 +450,6 @@ def write_settings(path, settings):
     target = os.path.realpath(path)
     mode = os.stat(target).st_mode & 0o777 if os.path.exists(target) else 0o600
     write_json(target, settings, mode=mode)
-
-
-def arguments(command):
-    """The shell words of `command`, or none when it cannot be split."""
-    try:
-        return shlex.split(command)
-    except ValueError:
-        return []
 
 
 BACKUP_SUFFIX = '.bak-ai-usages'
@@ -516,205 +487,20 @@ def read_restore_records(path):
 
 @contextmanager
 def settings_lock(state):
-    """The hook and status line installers both edit Claude settings."""
-    with open(os.path.join(state, 'claude-hook.lock'), 'a') as lock:
+    """One status line install or uninstall at a time."""
+    with open(os.path.join(state, 'statuslines.lock'), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
-
-
-@contextmanager
-def claude_records():
-    """Serialize settings and ownership updates across Claude profiles."""
-    state = state_dir()
-    path = os.path.join(state, 'claude-hook.json')
-    with settings_lock(state):
-        records = read_restore_records(path)
-        if 'original_statusLine' in records:
-            records = {'legacy': records}
-        profiles = records.setdefault('profiles', {})
-        if not isinstance(profiles, dict):
-            raise ValueError(f'invalid Claude profiles in {path}')
-        yield path, records
-
-
-def write_claude_records(path, records):
-    if records['profiles'] or len(records) > 1:
-        write_json(path, records)
-    else:
-        with suppress(FileNotFoundError):
-            os.unlink(path)
 
 
 def status_command(status_line):
     return status_line.get('command') if isinstance(status_line, dict) else None
 
 
-def legacy_claude_backup(path, original):
-    """Return whether the backup confirms ownership, or None if inconclusive."""
-    backup = read_json(path + BACKUP_SUFFIX)
-    if not isinstance(backup, dict):
-        return None
-    saved = backup.get('statusLine')
-    if saved == original:
-        return True
-    command = status_command(saved)
-    if isinstance(command, str) and 'claude_tee.py' in command:
-        return None  # earlier repoints could replace the original backup with a wrapped one
-    return False
-
-
-def claude_profile(records, path, key, command, *, adopt=False):
-    """Find this profile's entry, binding a verified legacy record in memory."""
-    profiles = records['profiles']
-    if key in profiles:
-        if adopt:
-            raise ValueError(f'{path} already has a Claude hook restore record')
-        entry = profiles[key]
-        if not isinstance(entry, dict) or 'original_statusLine' not in entry:
-            raise ValueError(f'invalid Claude hook restore record for {path}')
-        return entry, False
-
-    legacy = records.get('legacy')
-    if isinstance(legacy, dict) and 'original_statusLine' in legacy:
-        original = legacy['original_statusLine']
-        expected = legacy['installed_command'] if 'installed_command' in legacy else wrapped_command(original)
-        if isinstance(expected, str) and command == expected:
-            proof = legacy_claude_backup(path, original)
-            if proof is False:
-                raise ValueError(f'{path}{BACKUP_SUFFIX} conflicts with the legacy Claude hook record')
-            if proof is None and not adopt:
-                raise ValueError('legacy Claude hook owner is unverified. If this is the original profile, '
-                                 'run install-claude-hook --adopt-legacy')
-            entry = {'original_statusLine': original, 'installed_command': command}
-            profiles[key] = entry
-            del records['legacy']
-            return entry, True
-    if adopt:
-        raise ValueError(f'no legacy Claude hook record matches the exact command in {path}')
-    return None, False
-
-
 def owned_claude_command(entry, command):
     return entry is not None and isinstance(command, str) and (
         command == entry.get('installed_command') or command == entry.get('pending_command')
     )
-
-
-def cmd_install_hook(args):
-    try:
-        with claude_records() as (record_path, records):
-            return install_claude_hook(record_path, records, adopt=getattr(args, 'adopt_legacy', False))
-    except (OSError, ValueError) as error:
-        print(f'Claude hook: {error}', file=sys.stderr)
-        return 1
-
-
-def install_claude_hook(record_path, records, *, adopt):
-    path = claude_settings()
-    key = os.path.realpath(path)
-    fresh = not os.path.lexists(path)
-    settings = {} if fresh else read_json(path)
-    if not isinstance(settings, dict):
-        raise ValueError(f'cannot read {path} as a JSON object')
-    current = settings.get('statusLine')
-    command = status_command(current)
-    entry, bound = claude_profile(records, path, key, command, adopt=adopt)
-    profiles = records['profiles']
-    if adopt:
-        write_claude_records(record_path, records)
-        print(f'adopted legacy Claude hook record for {path}')
-        return 0
-
-    if owned_claude_command(entry, command):
-        original = entry['original_statusLine']
-        new_command = wrapped_command(original)
-        if command == new_command:
-            if bound or 'pending_command' in entry:
-                profiles[key] = {'original_statusLine': original, 'installed_command': command}
-                write_claude_records(record_path, records)
-            print('already installed')
-            return 0
-        backup = backup_settings(path, REPOINT_BACKUP_SUFFIX)
-        # Keep both exact commands until settings and ownership metadata agree.
-        # Either write can fail, and the next invocation checks the actual command.
-        profiles[key] = {'original_statusLine': original, 'installed_command': command,
-                         'pending_command': new_command}
-        write_claude_records(record_path, records)
-        settings['statusLine'] = dict(current, command=new_command)
-        write_settings(path, settings)
-        profiles[key] = {'original_statusLine': original, 'installed_command': new_command}
-        write_claude_records(record_path, records)
-        print(f'updated to this checkout: {new_command}\nbackup: {backup}')
-        return 0
-
-    if command == claude_command():
-        print('the bundled Claude status line already saves usage; nothing to wrap')
-        return 0
-
-    # A moved checkout still owns its old command. Leave it visible to install-statuslines.
-    statuslines = read_json(os.path.join(os.path.dirname(record_path), 'statuslines.json'))
-    if isinstance(statuslines, dict) and owned_claude_command(claude_entry(claude_entries(statuslines), key), command):
-        print('the bundled Claude status line already saves usage; run install-statuslines to update its path')
-        return 0
-
-    if isinstance(command, str) and 'claude_tee.py' in command:
-        if TEE in arguments(command):
-            print('already installed')
-            return 0
-        raise ValueError('statusLine runs a claude_tee.py command this installer did not write; left unchanged')
-
-    if fresh:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        backup = None
-    else:
-        backup = backup_settings(path)
-    new = dict(current) if isinstance(current, dict) else {'type': 'command'}
-    new['command'] = wrapped_command(current)
-    profiles[key] = {'original_statusLine': current, 'installed_command': new['command']}
-    write_claude_records(record_path, records)
-    settings['statusLine'] = new
-    try:
-        write_settings(path, settings)
-    except OSError:
-        if entry is None:
-            del profiles[key]
-        else:
-            profiles[key] = entry
-        with suppress(OSError):
-            write_claude_records(record_path, records)
-        raise
-    print(f'installed: {new["command"]}' + (f'\nbackup: {backup}' if backup else ''))
-    return 0
-
-
-def cmd_uninstall_hook(args):
-    try:
-        with claude_records() as (record_path, records):
-            path = claude_settings()
-            settings = read_json(path)
-            if not isinstance(settings, dict):
-                raise ValueError('nothing to restore')
-            key = os.path.realpath(path)
-            command = status_command(settings.get('statusLine'))
-            entry, _ = claude_profile(records, path, key, command)
-            if entry is None:
-                raise ValueError('nothing to restore')
-            if not owned_claude_command(entry, command):
-                print('statusLine no longer uses the hook; leaving it unchanged')
-                return 0
-            original = entry['original_statusLine']
-            if original is None:
-                settings.pop('statusLine', None)
-            else:
-                settings['statusLine'] = original
-            write_settings(path, settings)
-            del records['profiles'][key]
-            write_claude_records(record_path, records)
-    except (OSError, ValueError) as error:
-        print(f'Claude hook: {error}', file=sys.stderr)
-        return 1
-    print('restored original statusLine')
-    return 0
 
 
 # Claude, agy and Codex status lines -------------------------------------------
@@ -792,9 +578,6 @@ def install_claude(record_path, record):
             record.update(persist(final))
         return 'claude: already installed'
     if not owned and isinstance(command, str) and command.strip():
-        if 'claude_tee.py' in command:
-            return ('claude: statusLine runs the install-claude-hook wrapper; left alone '
-                    '(run uninstall-claude-hook first to use the bundled line instead)')
         return f'claude: has its own statusLine command ({command}); left alone'
 
     try:
@@ -1057,11 +840,6 @@ def main(argv=None):
                                    'and rotate run.log')
         loop.set_defaults(func=func)
     sub.add_parser('stop').set_defaults(func=cmd_stop)
-    install_hook = sub.add_parser('install-claude-hook')
-    install_hook.add_argument('--adopt-legacy', action='store_true',
-                              help='bind a verified legacy restore record to these Claude settings')
-    install_hook.set_defaults(func=cmd_install_hook)
-    sub.add_parser('uninstall-claude-hook').set_defaults(func=cmd_uninstall_hook)
     sub.add_parser('install-statuslines').set_defaults(func=cmd_install_statuslines)
     sub.add_parser('uninstall-statuslines').set_defaults(func=cmd_uninstall_statuslines)
     args = parser.parse_args(argv)

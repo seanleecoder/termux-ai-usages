@@ -13,13 +13,11 @@ process running as the same user.
 
 - It runs `claude`, `codex` and `agy` with your sign-ins, from its
   state directory, and `termux-notification`.
-- The Claude Code hook runs your original status line command through the
-  shell, as Claude Code itself would.
 - Its state directory (`~/.local/state/ai-usages`, mode 0700) holds usage
   numbers, your original status line settings and the loop's log. Backups of
   edited settings sit beside the originals with the same mode. The install
   backup is `*.bak-ai-usages`. A separate rolling `*.bak-ai-usages.repoint`
-  backup captures settings immediately before a Claude or agy hook is repointed.
+  backup captures settings immediately before a Claude or agy status line is repointed.
 - Codex session logs, which contain prompts, are read locally for rate-limit
   lines only. Nothing from them besides usage numbers is kept.
 

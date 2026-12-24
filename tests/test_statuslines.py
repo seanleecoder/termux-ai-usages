@@ -407,14 +407,11 @@ class ClaudeInstallStatuslinesTest(unittest.TestCase):
                 self.assertNotIn('claude', read_json(self.record) or {})
 
     def test_other_commands_are_left_alone(self):
-        for command in ('bash ~/mine.sh', f'python3 -I {self.tmp.name}/mine/claude_statusline.py',
-                        f'python3 -I {cli.TEE} --none', f'python3 -I {cli.TEE} --script /x/sl.py'):
+        for command in ('bash ~/mine.sh', f'python3 -I {self.tmp.name}/mine/claude_statusline.py'):
             with self.subTest(command=command):
                 self.write({'statusLine': {'type': 'command', 'command': command}})
                 out = self.quiet(cli.cmd_install_statuslines)
                 self.assertIn('left alone', out)
-                if 'claude_tee.py' in command:
-                    self.assertIn('uninstall-claude-hook', out)
                 self.assertEqual(read_json(self.settings)['statusLine']['command'], command)
                 self.assertIn('claude: nothing to restore', self.quiet(cli.cmd_uninstall_statuslines))
                 self.assertEqual(read_json(self.settings)['statusLine']['command'], command)
@@ -616,47 +613,6 @@ sys.exit(cli.main([sys.argv[3]]))
         self.quiet(cli.cmd_uninstall_statuslines)
         self.assertEqual(read_json(self.settings), {'model': 'c'})
         self.assertFalse(os.path.exists(self.record))
-
-    def test_hook_and_statusline_installer_order_after_move(self):
-        hook = os.path.join(self.tmp.name, 'state', 'claude-hook.json')
-        old = os.path.join(self.tmp.name, 'old', 'claude_statusline.py')
-        for hook_first in (True, False):
-            with self.subTest(hook_first=hook_first):
-                self.write({'model': 'x'})
-                with mock.patch.object(cli, 'CLAUDE_STATUSLINE', old):
-                    self.quiet(cli.cmd_install_statuslines)
-                if hook_first:
-                    before = read(self.settings)
-                    self.assertIn('install-statuslines', self.quiet(cli.cmd_install_hook))
-                    self.assertEqual(read(self.settings), before)
-                self.quiet(cli.cmd_install_statuslines)
-                if not hook_first:
-                    self.quiet(cli.cmd_install_hook)
-                self.assertFalse(os.path.exists(hook))
-                command = read_json(self.settings)['statusLine']['command']
-                self.assertEqual(command, cli.claude_command())
-                self.assertEqual(subprocess.check_output(command, shell=True, input='{}', text=True, timeout=30),
-                                 'usage ?\n')
-                self.quiet(cli.cmd_uninstall_statuslines)
-                self.assertEqual(read_json(self.settings), {'model': 'x'})
-
-        # The same filename without a matching record belongs to the user.
-        custom = {'statusLine': {'type': 'command', 'command': f'python3 -I {old}'}}
-        self.write(custom)
-        self.quiet(cli.cmd_install_hook)
-        self.assertIn('claude_tee.py', read_json(self.settings)['statusLine']['command'])
-        self.quiet(cli.cmd_uninstall_hook)
-        self.assertEqual(read_json(self.settings), custom)
-
-    def test_hook_does_not_wrap_the_bundled_line(self):
-        self.write({})
-        self.quiet(cli.cmd_install_statuslines)
-        before = read(self.settings)
-        with redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(cli.cmd_install_hook(None), 0)
-        self.assertIn('already saves usage', out.getvalue())
-        self.assertEqual(read(self.settings), before)
-        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, 'state', 'claude-hook.json')))
 
 
 if __name__ == '__main__':
