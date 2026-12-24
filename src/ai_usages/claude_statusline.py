@@ -10,8 +10,7 @@ the server has reported any usage both windows read `usage ?`, never 0%.
 Wired as `statusLine` in Claude's settings.json by `ai-usages install-statuslines`,
 run as `python3 -I <this file>`. Claude pipes the session's JSON on stdin;
 `rate_limits` appears only once the server has reported usage. Each redraw also
-saves the usage numbers the way claude_tee.py does (same file, lock and merge),
-so this line needs no `install-claude-hook`. Saving never breaks the status
+saves the usage numbers through claude_tee.py. Saving never breaks the status
 line, and bad input prints a short marker and exits 0.
 
 Standalone on purpose: `python3 -I` leaves this directory off sys.path, so

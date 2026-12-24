@@ -1,31 +1,19 @@
-"""Claude Code statusLine wrapper: save the plan usage, then render the real status line.
+"""Save the plan usage that Claude Code passes to its status line.
 
-Wired by `ai-usages install-claude-hook` as
+`claude_statusline.py` calls `save` with the session JSON. Only the numeric
+`rate_limits` fields are saved, to <state>/claude.json, and only when at least one
+window has a numeric `used_percentage`: a new session reports no `rate_limits`
+until the server answers, and must not erase the last known values. Each window is
+merged with the saved one (`merge_saved`), so an idle session redrawing older cached
+numbers cannot replace newer ones, and the file is rewritten only when a stored
+field changes.
 
-    python3 -I <this file> --script <original statusline.py>
-    python3 -I <this file> --command '<original shell command>'
-    python3 -I <this file> --none          (there was no status line)
-
-Claude pipes the session JSON on stdin. Only the numeric `rate_limits` fields are
-saved, to <state>/claude.json, and only when at least one window has a numeric
-`used_percentage`: a new session reports no `rate_limits` until the server
-answers, and must not erase the last known values. Each window is merged with the
-saved one (`merge_saved`), so an idle session redrawing older cached numbers
-cannot replace newer ones, and the file is rewritten only when a stored field
-changes. The original status line then receives the same stdin, in this process
-for a Python script (no second interpreter start). Saving never breaks the
-status line.
-
-Standalone on purpose: `python3 -I` leaves this directory off sys.path.
+Loaded by its path, so it imports nothing from this package.
 """
 import fcntl
-import io
 import json
 import math
 import os
-import runpy
-import subprocess
-import sys
 import tempfile
 import time
 
@@ -193,34 +181,3 @@ def save_locked(path, record):
         except OSError:
             pass
         raise
-
-
-def render(argv, text):
-    if len(argv) == 2 and argv[0] == '--script':
-        sys.stdin = io.TextIOWrapper(io.BytesIO(text.encode('utf-8')), encoding='utf-8')
-        sys.argv = [argv[1]]
-        runpy.run_path(argv[1], run_name='__main__')
-    elif len(argv) == 2 and argv[0] == '--command':
-        result = subprocess.run(argv[1], shell=True, input=text, text=True, stdout=subprocess.PIPE)
-        sys.stdout.write(result.stdout)
-    elif argv == ['--none']:
-        pass
-    else:
-        print('status: ai-usages hook misconfigured')
-
-
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    text = sys.stdin.read()
-    try:
-        save(text, time.time())
-    except Exception:
-        pass
-    try:
-        render(argv, text)
-    except Exception:
-        print('status: error')
-
-
-if __name__ == '__main__':
-    main()

@@ -214,7 +214,7 @@ class MacosPluginTest(unittest.TestCase):
         self.assertEqual(shutil.which('codex', path=path), os.path.join(nvm, 'codex'))
         self.assertEqual(rendered['ProgramArguments'][:4],
                          [os.path.abspath(sys.executable), '-I', '-B', os.path.join(ROOT, 'ai-usages')])
-        self.assertNotIn('__', plistlib.dumps(rendered).decode())
+        self.assertNotRegex(plistlib.dumps(rendered).decode(), '__[A-Z]+__')
 
     def test_launchagent_profiles(self):
         cwd = os.path.realpath(self.state)
