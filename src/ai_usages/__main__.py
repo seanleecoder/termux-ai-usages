@@ -1,14 +1,12 @@
 """ai-usages: live Claude Code, Codex and Antigravity usage in an Android notification.
 
     ai-usages status                 print the current usage once
-    ai-usages run                    keep the notification updated (foreground)
-    ai-usages start | stop           run it in the background | stop it
+    ai-usages run                    keep the notification updated, until Ctrl-C or SIGTERM
     ai-usages install-statuslines    Claude: bundled status line; agy: same format; Codex: same item order
     ai-usages uninstall-statuslines  restore all three
 """
 import argparse
 import copy
-import errno
 import fcntl
 import json
 import os
@@ -16,7 +14,6 @@ import re
 import shlex
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -25,13 +22,12 @@ import traceback
 from contextlib import contextmanager, suppress
 
 from . import __version__, notify
-from .collectors import CODEX_EXIT_TIMEOUT, Collector
-from .state import child_env, read_json, state_dir, write_json
+from .collectors import Collector
+from .state import read_json, state_dir, write_json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGY_STATUSLINE = os.path.join(HERE, 'agy_statusline.py')
 CLAUDE_STATUSLINE = os.path.join(HERE, 'claude_statusline.py')
-ENTRY = os.path.join(os.path.dirname(os.path.dirname(HERE)), 'ai-usages')
 
 
 def cmd_status(args):
@@ -104,27 +100,15 @@ def no_notification_message():
     return MACOS_NO_NOTIFICATION if sys.platform == 'darwin' else NO_NOTIFICATION
 
 
-RUN_LOCK_FD = '_AI_USAGES_RUN_LOCK_FD'
 LOG_LIMIT = 1024 * 1024
 
 
-def open_run_lock(path, inherited):
-    if inherited is None:
-        return open(path, 'a')
-    fd = int(inherited)
-    if fd < 3 or not os.path.samestat(os.fstat(fd), os.stat(path)):
-        raise ValueError('inherited descriptor does not refer to run.lock')
-    os.set_inheritable(fd, False)
-    return os.fdopen(fd, 'a')
-
-
 def cmd_run(args):
-    inherited = os.environ.pop(RUN_LOCK_FD, None)
     launchd = getattr(args, 'launchd', False)
     state = state_dir()
     try:
-        lock = open_run_lock(os.path.join(state, 'run.lock'), inherited)
-    except (OSError, ValueError, OverflowError) as error:
+        lock = open(os.path.join(state, 'run.lock'), 'a')
+    except OSError as error:
         print(f'cannot open run.lock: {error}', file=sys.stderr)
         return 1
     with lock:
@@ -150,7 +134,7 @@ def cmd_run(args):
             return 0 if launchd else 1
         if launchd:
             rotate_daemon_log(state)  # launchd appends to run.log forever: cap it before starting
-        return run_locked(args, state, daemon=inherited is not None or launchd)
+        return run_locked(args, state, daemon=launchd)
 
 
 def rotate_daemon_log(state):
@@ -203,10 +187,8 @@ def run_locked(args, state, *, daemon=False):
     signal.signal(signal.SIGHUP, stop)
     refresh = os.path.join(state, 'refresh')
     refresh_command = f"{shutil.which('touch') or 'touch'} {shlex.quote(refresh)}"
-    interval = DEFAULT_INTERVAL if args.interval is None else args.interval
-    poll_interval = DEFAULT_POLL_INTERVAL if args.poll_interval is None else args.poll_interval
     collector = Collector(state)
-    collector.agy.every = collector.codex.live_every = collector.claude.live_every = poll_interval
+    collector.agy.every = collector.codex.live_every = collector.claude.live_every = args.poll_interval
     last, force, last_error = None, True, None
     # No wake lock: the loop pauses while the device sleeps, and the boot-clock
     # deadline below (it counts sleep) makes it update as soon as the device wakes.
@@ -214,7 +196,7 @@ def run_locked(args, state, *, daemon=False):
         try:
             while True:
                 try:
-                    last = tick(collector, state, last, force, refresh_command, interval)
+                    last = tick(collector, state, last, force, refresh_command, args.interval)
                     last_error = None
                 except Exception:
                     error = traceback.format_exc()
@@ -224,7 +206,7 @@ def run_locked(args, state, *, daemon=False):
                         print(error, end='', file=sys.stderr, flush=True)
                     last_error = error
                 force = False
-                deadline = clock() + interval
+                deadline = clock() + args.interval
                 while clock() < deadline:
                     if os.path.exists(refresh):
                         with suppress(FileNotFoundError):
@@ -254,8 +236,8 @@ def lock_held(state):
         return False
 
 
-def running_owner(state):
-    """Return the PID and file identity of the published, locked daemon record."""
+def running_pid(state):
+    """The PID in the published, locked daemon record, or None."""
     if not lock_held(state):
         return None
     path = os.path.join(state, 'run.pid')
@@ -265,26 +247,19 @@ def running_owner(state):
                 fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 pid = int(handle.read())
-                info = os.fstat(handle.fileno())
-                if 0 < pid <= 2**31 - 1 and os.path.samestat(info, os.stat(path)):
-                    return pid, info.st_dev, info.st_ino
+                if 0 < pid <= 2**31 - 1 and os.path.samestat(os.fstat(handle.fileno()), os.stat(path)):
+                    return pid
     except (OSError, ValueError):
         pass
     return None
 
 
-def running_pid(state):
-    owner = running_owner(state)
-    return owner[0] if owner else None
-
-
-STOP_TIMEOUT = notify.CLEANUP_TIMEOUT + CODEX_EXIT_TIMEOUT + 2
 LOCK_RETRY = 0.1
 
 
 def acquire_run_lock(state, handle):
     """Return 'acquired', 'running' for a published owner, or 'busy' on timeout."""
-    # A lock_held probe from start or stop holds the lifetime lock shared for an instant.
+    # A lock_held probe, as the menu bar plugin makes, holds the lifetime lock shared for an instant.
     deadline = time.monotonic() + 1
     while True:
         try:
@@ -296,146 +271,6 @@ def acquire_run_lock(state, handle):
             if time.monotonic() >= deadline:
                 return 'busy'
         time.sleep(LOCK_RETRY)
-
-
-def pidfd_signaler():
-    """Return a PID descriptor opener and SIGTERM sender, if the platform exposes them."""
-    if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
-        return os.pidfd_open, lambda fd: signal.pidfd_send_signal(fd, signal.SIGTERM)
-    if sys.platform != 'android':
-        return None
-    try:
-        import ctypes
-
-        libc = ctypes.CDLL(None, use_errno=True)
-        open_pid = libc.pidfd_open
-        send_signal = libc.pidfd_send_signal
-    except (ImportError, OSError, AttributeError):
-        return None
-    open_pid.argtypes = (ctypes.c_int, ctypes.c_uint)
-    open_pid.restype = ctypes.c_int
-    send_signal.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)
-    send_signal.restype = ctypes.c_int
-
-    def checked(function, *args):
-        result = function(*args)
-        if result < 0:
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error))
-        return result
-
-    return (lambda pid: checked(open_pid, pid, 0),
-            lambda fd: checked(send_signal, fd, signal.SIGTERM, None, 0))
-
-
-def stop_owner(state, owner, signaler):
-    """Signal a publication only while it still identifies the locked daemon."""
-    pid = owner[0]
-    fd = None
-    try:
-        if signaler is not None:
-            open_pid, send_signal = signaler
-            try:
-                fd = open_pid(pid)
-            except OSError as error:
-                if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
-                    raise
-        if running_owner(state) != owner:
-            return False
-        if fd is not None:
-            send_signal(fd)
-        else:
-            os.kill(pid, signal.SIGTERM)
-        return True
-    except ProcessLookupError:
-        return False
-    finally:
-        if fd is not None:
-            os.close(fd)
-
-
-def ignored_options(args):
-    return [option for option, value in (('--interval', args.interval), ('--poll-interval', args.poll_interval))
-            if value is not None]
-
-
-def cmd_start(args):
-    state = state_dir()
-    # The child inherits this locked file description before the parent closes it.
-    with open(os.path.join(state, 'run.lock'), 'a') as lock:
-        deadline = time.monotonic() + 1
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if running_pid(state) is not None:
-                    print('already running')
-                    ignored = ignored_options(args)
-                    if ignored:
-                        print(f'{" and ".join(ignored)} ignored: run ai-usages stop, then start, to apply',
-                              file=sys.stderr)
-                    return 0
-                if time.monotonic() >= deadline:
-                    print('ai-usages is busy starting or stopping', file=sys.stderr)
-                    return 1
-            time.sleep(LOCK_RETRY)
-        try:
-            ready = notify.available()
-        except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 1
-        if not ready:
-            print(no_notification_message(), file=sys.stderr)
-            return 1
-        path = os.path.join(state, 'run.log')
-        with suppress(FileNotFoundError):
-            if os.path.getsize(path) > LOG_LIMIT:
-                os.replace(path, path + '.1')  # keep one previous log
-        interval = DEFAULT_INTERVAL if args.interval is None else args.interval
-        poll_interval = DEFAULT_POLL_INTERVAL if args.poll_interval is None else args.poll_interval
-        command = [sys.executable, '-I', '-B', ENTRY, 'run',
-                   '--interval', str(interval), '--poll-interval', str(poll_interval)]
-        fd = lock.fileno()
-        env = child_env(state=state)
-        env[RUN_LOCK_FD] = str(fd)
-        try:
-            with open(path, 'a') as log:
-                # The state directory as cwd: the daemon never holds the caller's directory open.
-                subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                 start_new_session=True, cwd=state, env=env, pass_fds=(fd,))
-        except OSError as error:
-            print(f'cannot start ai-usages: {error}', file=sys.stderr)
-            return 1
-    print(f'started; log: {path}')
-    return 0
-
-
-def cmd_stop(args):
-    state = state_dir()
-    if not lock_held(state):
-        print('not running')
-        return 0
-    deadline = time.monotonic() + STOP_TIMEOUT
-    signaled = None
-    signaler = pidfd_signaler()
-    while lock_held(state):
-        owner = running_owner(state)
-        if owner is not None:
-            if signaled is not None and owner != signaled:
-                break  # a replacement already holds the lifetime lock
-            if signaled is None and stop_owner(state, owner, signaler):
-                signaled = owner
-                deadline = time.monotonic() + STOP_TIMEOUT  # give cleanup its full budget after publication
-        if time.monotonic() >= deadline:
-            if signaled is None:
-                print('ai-usages did not publish a locked PID file', file=sys.stderr)
-            else:
-                print(f'pid {signaled[0]} did not stop within {STOP_TIMEOUT} s', file=sys.stderr)
-            return 1
-        time.sleep(LOCK_RETRY)
-    print('stopped')
-    return 0
 
 
 # Settings files ---------------------------------------------------------------
@@ -825,21 +660,17 @@ def main(argv=None):
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('status').set_defaults(func=cmd_status)
-    for name, func in (('run', cmd_run), ('start', cmd_start)):
-        loop = sub.add_parser(name)
-        # default None: start can tell an option given while the daemon already runs (and ignores it).
-        loop.add_argument('--interval', type=seconds(1),
-                          help=f'seconds between local checks (default {DEFAULT_INTERVAL})')
-        loop.add_argument('--poll-interval', type=seconds(0),
-                          help=f'base seconds between live reads (default {DEFAULT_POLL_INTERVAL}, '
-                               '0 turns live reads off). Idle agy polls back off up to 30 minutes')
-        if name == 'run':
-            loop.add_argument('--launchd', action='store_true',
-                              help='supervised by launchd: exit 0 for a confirmed running daemon or a '
-                                   'notification configuration error, exit 1 on lock timeout for retry, '
-                                   'and rotate run.log')
-        loop.set_defaults(func=func)
-    sub.add_parser('stop').set_defaults(func=cmd_stop)
+    loop = sub.add_parser('run')
+    loop.add_argument('--interval', type=seconds(1), default=DEFAULT_INTERVAL,
+                      help='seconds between local checks (default %(default)s)')
+    loop.add_argument('--poll-interval', type=seconds(0), default=DEFAULT_POLL_INTERVAL,
+                      help='base seconds between live reads (default %(default)s, '
+                           '0 turns live reads off). Idle agy polls back off up to 30 minutes')
+    loop.add_argument('--launchd', action='store_true',
+                      help='supervised by launchd: exit 0 for a confirmed running daemon or a '
+                           'notification configuration error, exit 1 on lock timeout for retry, '
+                           'and rotate run.log')
+    loop.set_defaults(func=cmd_run)
     sub.add_parser('install-statuslines').set_defaults(func=cmd_install_statuslines)
     sub.add_parser('uninstall-statuslines').set_defaults(func=cmd_uninstall_statuslines)
     args = parser.parse_args(argv)

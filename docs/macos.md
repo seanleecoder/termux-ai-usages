@@ -63,8 +63,7 @@ start at the directory where you run the renderer.
 
 The plugin uses its own `AI_USAGES_STATE` if SwiftBar sets one, then the state
 directory of the installed LaunchAgent, then `~/.local/state/ai-usages`, so it
-follows a custom state directory without any SwiftBar setup. Run `ai-usages stop`
-with the same `AI_USAGES_STATE` as the agent. An installed plist keeps its state
+follows a custom state directory without any SwiftBar setup. An installed plist keeps its state
 directory until you re-render and reload it.
 
 The renderer tries the Apple Silicon and Intel Homebrew Python paths in order,
@@ -101,15 +100,13 @@ a CLI, or switching Node versions. Existing plists keep the settings from the la
 
 Manage the LaunchAgent with `launchctl`:
 
-- Stop: `ai-usages stop` (exits 0; `KeepAlive.SuccessfulExit = false` keeps it
-  stopped while still auto-restarting after crashes) or
-  `launchctl bootout "gui/$(id -u)/io.github.seanleecoder.ai-usages"`.
-- Restart under `launchd` after `ai-usages stop`:
-  `launchctl kickstart -k "gui/$(id -u)/io.github.seanleecoder.ai-usages"`.
-  Do not run `ai-usages start` while the LaunchAgent is loaded. If another
+- Stop: `launchctl bootout "gui/$(id -u)/io.github.seanleecoder.ai-usages"`.
+- Start it again with `launchctl bootstrap "gui/$(id -u)"
+  ~/Library/LaunchAgents/io.github.seanleecoder.ai-usages.plist`. To restart a
+  loaded one: `launchctl kickstart -k "gui/$(id -u)/io.github.seanleecoder.ai-usages"`.
+- Do not run `ai-usages run` while the LaunchAgent is loaded. If another
   daemon holds the lock and has published its PID, `run --launchd` exits 0
-  and stays stopped. After `ai-usages stop`, use the `kickstart` command above
-  to restore supervision. If the lock stays busy for one second without a
+  and stays stopped. Stop the other one, then use `kickstart`. If the lock stays busy for one second without a
   confirmed owner, the agent exits 1 so `launchd` can retry after 30 seconds.
 - A notification configuration error (an unknown `AI_USAGES_NOTIFY`, or
   `termux` without `termux-notification`) is logged once and leaves the agent
@@ -123,8 +120,8 @@ Notes for macOS:
 - Clicking **Refresh** in the menu bar touches `<state>/refresh` to wake the
   daemon for a live poll. Live CLI polls take several seconds; the updated
   numbers appear on the next 15 s SwiftBar refresh.
-- Under `launchd`, `ai-usages run --launchd` rotates `run.log` the way `start`
-  does: past 1 MiB it moves the log to `run.log.1` (one archive is kept), at
+- Under `launchd`, `ai-usages run --launchd` rotates `run.log`:
+  past 1 MiB it moves the log to `run.log.1` (one archive is kept), at
   startup and before logging a new error.
 - A long `--interval` is fine: the menu bar only marks a snapshot "(stale)" once
   it is older than the daemon's interval plus about 210 s for slow CLI polls.

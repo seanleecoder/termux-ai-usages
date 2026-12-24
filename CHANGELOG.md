@@ -6,6 +6,9 @@
   `uninstall-claude-hook` with 0.4.0 before you upgrade, then use the bundled line
   (`install-statuslines`) or your own. Without the bundled line, Claude usage comes
   from `claude -p /usage`.
+- **Breaking:** `start` and `stop` are removed. Run `ai-usages stop` before you
+  upgrade. Then use the supervised Termux service in `docs/services.md`, the macOS
+  LaunchAgent (stop it with `launchctl bootout`), or `ai-usages run` in a terminal.
 - Grok Build support is removed: `grok` is no longer run and its usage is no longer
   shown.
 - Claude usage that drops before its reset now shows on the next live poll

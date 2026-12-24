@@ -2,13 +2,13 @@
 
 [Back to the README](../README.md)
 
-`ai-usages start` is enough for most setups. This page covers a supervised
-service that restarts after an exit, and starting at boot.
+`ai-usages run` stops when its terminal closes. This page covers a supervised
+service that keeps it running and restarts it after an exit, and starting at boot.
 
 ## Supervise with Termux services
 
-If you already use `termux-services`, run the notifier under its supervisor so
-it can restart after an exit. The service records its PID at startup, its exit
+Install `termux-services` (`pkg install termux-services`, then restart Termux) and
+run the notifier under its supervisor. The service records its PID at startup, its exit
 status, and foreground errors in `$PREFIX/var/log/sv/ai-usages/current`.
 
 In a Termux shell with the service supervisor running, prepare a disabled
@@ -65,11 +65,9 @@ EOF
 )
 ```
 
-If the regular daemon is running, stop it with `ai-usages stop` using the same
-state directory and wait for it to exit. Remove any Termux:Boot script that
-runs `ai-usages start`: it and the service would compete for the same state
-directory. Once `sv status ai-usages` reports that the service is down, use
-`sv up ai-usages` to start it for a trial. Check that the snapshot and Android
+Stop any other running notifier first, and remove any Termux:Boot script that runs
+`ai-usages start` from an earlier version. Once `sv status ai-usages` reports that
+the service is down, use `sv up ai-usages` to start it for a trial. Check that the snapshot and Android
 notification update before using `sv-enable ai-usages` to start it
 automatically whenever the Termux supervisor starts.
 
@@ -123,15 +121,11 @@ reboot the service stays down until you open Termux. To start it at boot
 instead, see [Start at boot](#start-at-boot).
 
 Use `sv down ai-usages` to stop it for the current supervisor session, or
-`sv-disable ai-usages` to keep it down across supervisor restarts. While the
-service is up, the supervisor always starts the notifier again after
-`ai-usages stop`, even though `ai-usages stop` prints `stopped`.
+`sv-disable ai-usages` to keep it down across supervisor restarts.
 
-To return to the regular daemon, run `sv-disable ai-usages`, wait until
-`sv status ai-usages` reports it down, and remove `$PREFIX/var/service/ai-usages`.
-For boot, put the regular `~/.termux/boot/ai-usages` script back, and remove
-`~/.termux/boot/start-services` only if you added it just for ai-usages. Then
-run `ai-usages start`.
+To remove it, run `sv-disable ai-usages`, wait until `sv status ai-usages` reports
+it down, and remove `$PREFIX/var/service/ai-usages`. Remove
+`~/.termux/boot/start-services` only if you added it just for ai-usages.
 
 `ai-usages run` exits with status 1 at once if another notifier holds the
 state directory's lock (`ai-usages is already running or busy starting or
@@ -148,26 +142,10 @@ the card stays stale points to the notification delivery path.
 ## Start at boot
 
 Install the Termux:Boot app (from the same source as Termux) and open it once.
-Termux:Boot runs every script in `~/.termux/boot/`, so install only one of the
-two scripts below: a regular daemon and a supervised notifier would compete
-for the same state directory.
+Termux:Boot runs every script in `~/.termux/boot/`.
 
-For the regular daemon: under Termux:Boot, PATH lacks your shell's additions,
-so the boot script sets it:
-
-```sh
-mkdir -p ~/.termux/boot
-cat > ~/.termux/boot/ai-usages <<'EOF'
-#!/data/data/com.termux/files/usr/bin/sh
-# Add the folders your CLIs are installed in, e.g. ~/.npm-global/bin or ~/.bun/bin.
-export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:$PATH"
-ai-usages start
-EOF
-chmod +x ~/.termux/boot/ai-usages
-```
-
-For a [supervised notifier](#supervise-with-termux-services), start the
-Termux supervisor instead. The service's `run` script already sets PATH. This
+To start the [supervised notifier](#supervise-with-termux-services), start the
+Termux supervisor. The service's `run` script already sets PATH. This
 also starts every other enabled Termux service. If you already start the
 supervisor at boot, you need no new script.
 
@@ -189,6 +167,6 @@ EOF
 )
 ```
 
-Neither boot script takes a wake lock, as the loop itself does not. Set
-Termux's battery usage to Unrestricted so Android does not stop what they
-start once the boot task returns.
+The boot script takes no wake lock, as the loop itself does not. Set
+Termux's battery usage to Unrestricted so Android does not stop what it
+starts once the boot task returns.

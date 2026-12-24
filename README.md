@@ -42,8 +42,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && . ~/.bashrc
 
 ai-usages status                # print once
 ai-usages install-statuslines   # optional: matching status lines for Claude, agy and Codex
-ai-usages start                 # background loop; the log is in ~/.local/state/ai-usages/run.log
-ai-usages stop
+ai-usages run                   # keep the notification updated, until Ctrl-C
 ```
 
 The loop takes no wake lock: it pauses while the phone sleeps and updates as
@@ -51,7 +50,10 @@ soon as it wakes, so the notification is current whenever you look at it. The
 notification's **Refresh** button forces an immediate update of every tool.
 Set Termux's battery usage to Unrestricted so Android does not stop it.
 
-`start` and `run` (the same loop in the foreground) take:
+To keep it running in the background, also after a reboot, set it up as a
+[supervised service](docs/services.md).
+
+`run` takes:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -59,7 +61,7 @@ Set Termux's battery usage to Unrestricted so Android does not stop it.
 | `--poll-interval SECONDS` | 180 | base interval between live reads. Idle agy polls back off. Set 0 to disable live reads, including Refresh |
 
 Before upgrading or moving a checkout with a running notifier, stop it with
-that checkout's `ai-usages stop` or, for a supervised notifier, `sv down ai-usages`.
+Ctrl-C or, for a supervised notifier, `sv down ai-usages`.
 If you move a supervised checkout, update the path in its `run` script before
 starting it again. After moving any checkout, run `ai-usages install-statuslines`
 from the new one.
@@ -109,14 +111,14 @@ override the status lines still show, but save no usage.
 
 - `ai-usages status` prints what the notification would show, with each
   tool's note.
-- `~/.local/state/ai-usages/run.log` has the background loop's errors, or
-  `$PREFIX/var/log/sv/ai-usages/current` for a supervised notifier.
+- A supervised notifier logs its errors to `$PREFIX/var/log/sv/ai-usages/current`,
+  the macOS LaunchAgent to `~/.local/state/ai-usages/run.log`.
 - No notification: check that `termux-notification --content test` shows one.
   If it hangs, Termux:API is missing, from another source than Termux, or not
   allowed to post notifications.
 - A tool is missing: run `command -v claude codex agy` in the shell that
-  starts ai-usages (for boot, that is the PATH in the boot script; for a
-  supervised notifier, the PATH in its service `run` script).
+  starts ai-usages (for a supervised notifier, the PATH in its service `run`
+  script).
 
 ## Tests
 

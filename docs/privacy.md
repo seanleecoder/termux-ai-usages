@@ -17,7 +17,7 @@ them.
   reset times, for Claude also the high before a drop, for agy every quota
   bucket's numbers), `snapshot.json` (what the notification shows), `statuslines.json` (your
   original statusLine settings, to restore them), `run.log` (errors, which can include file
-  paths). The daemon rotates `run.log` to `run.log.1` at startup or before
+  paths). Under macOS `launchd`, the notifier rotates `run.log` to `run.log.1` at startup or before
   writing the next distinct error if the current log exceeds 1 MiB. The
   directory also holds lock and PID files. A notifier supervised by Termux
   services writes no `run.log`: its errors go to

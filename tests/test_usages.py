@@ -14,7 +14,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1271,24 +1271,6 @@ class RunLoopTest(TempState):
         mocks['remove'].assert_not_called()
 
 
-DAEMON = """import fcntl, os, signal, sys, time
-sys.path.insert(0, sys.argv[1])
-from ai_usages import __main__ as cli
-state, delay, wait_to_publish = sys.argv[2], float(sys.argv[3]), sys.argv[4] == 'True'
-with open(os.path.join(state, 'run.lock'), 'a') as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    if delay < 0:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    else:
-        signal.signal(signal.SIGTERM, lambda *a: (time.sleep(delay), sys.exit(0)))
-    if wait_to_publish:
-        print('starting', flush=True)
-        sys.stdin.readline()
-    with cli.publish_pid(state):
-        print('ready', flush=True)
-        time.sleep(60)
-"""
-
 RUN_DAEMON = """import sys
 sys.path.insert(0, sys.argv[1])
 from ai_usages import __main__ as cli
@@ -1304,7 +1286,7 @@ sys.exit(cli.main(['run', '--poll-interval', '0']))
 """
 
 
-class StartStopTest(TempState):
+class RunProcessTest(TempState):
     def spawn(self, script, args, ready='ready', env=None):
         child = subprocess.Popen([sys.executable, '-I', '-B', '-c', script, os.path.join(ROOT, 'src'), *args],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
@@ -1321,97 +1303,12 @@ class StartStopTest(TempState):
         self.assertEqual(child.stdout.readline().strip(), ready)
         return child
 
-    def daemon(self, delay, wait_to_publish=False):
-        return self.spawn(DAEMON, [self.state, str(delay), str(wait_to_publish)],
-                          'starting' if wait_to_publish else 'ready')
-
-    def quiet(self, func):
-        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
-            code = func(None)
-        return code, out.getvalue()
-
     def test_stale_pid_without_lock_is_not_running(self):
         with open(os.path.join(self.state, 'run.pid'), 'w') as handle:
             handle.write(f'{os.getpid()}\n')  # alive, same uid, but not the loop
         self.assertIsNone(cli.running_pid(self.state))
-        with mock.patch.object(cli.os, 'kill') as kill:
-            self.assertEqual(self.quiet(cli.cmd_stop), (0, 'not running\n'))
-        kill.assert_not_called()
 
-    def test_stop_waits_until_the_loop_has_exited(self):
-        child = self.daemon(0.3)
-        self.assertEqual(cli.running_pid(self.state), child.pid)
-        self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
-        self.assertFalse(cli.lock_held(self.state))
-        self.assertEqual(child.wait(5), 0)
-
-    def test_stop_reports_a_loop_that_does_not_exit(self):
-        self.daemon(-1)
-        with mock.patch.object(cli, 'STOP_TIMEOUT', 0.5):
-            self.assertEqual(self.quiet(cli.cmd_stop)[0], 1)
-
-    def test_stop_waits_for_locked_pid_instead_of_signaling_stale_pid(self):
-        with open(os.path.join(self.state, 'run.pid'), 'w') as handle:
-            handle.write(f'{os.getpid()}\n')
-        child = self.daemon(0, wait_to_publish=True)
-        self.assertIsNone(cli.running_pid(self.state))
-        find_owner, send_signal = cli.running_owner, os.kill
-        released = False
-
-        def owner(state):
-            nonlocal released
-            found = find_owner(state)
-            if not released:
-                self.assertIsNone(found)
-                child.stdin.write('\n')
-                child.stdin.flush()
-                released = True
-            return found
-
-        def kill(pid, signum):
-            self.assertEqual(pid, child.pid)
-            send_signal(pid, signum)
-
-        with mock.patch.object(cli, 'running_owner', side_effect=owner), \
-                mock.patch.object(cli, 'pidfd_signaler', return_value=None), \
-                mock.patch.object(cli.os, 'kill', side_effect=kill) as signal_call:
-            self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
-        signal_call.assert_called_once_with(child.pid, signal.SIGTERM)
-        self.assertEqual(child.wait(5), 0)
-
-    def test_stop_does_not_unlock_or_signal_the_replacement(self):
-        original = self.daemon(0)
-        signal_owner = cli.stop_owner
-        replacement = None
-
-        def replace_daemon(state, owner, signaler):
-            nonlocal replacement
-            self.assertEqual(owner[0], original.pid)
-            self.assertTrue(signal_owner(state, owner, signaler))
-            self.assertEqual(original.wait(5), 0)
-            replacement = self.daemon(-1)
-            return True
-
-        with mock.patch.object(cli, 'stop_owner', side_effect=replace_daemon) as stop:
-            self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
-        self.assertEqual(stop.call_count, 1)
-        self.assertEqual(cli.running_pid(self.state), replacement.pid)
-
-    def test_start_while_running_warns_about_ignored_intervals(self):
-        self.daemon(60)
-        for argv, warned in (([], None), (['--interval', '30'], '--interval'),
-                             (['--poll-interval', '0'], '--poll-interval')):
-            with self.subTest(argv=argv), mock.patch.object(cli.subprocess, 'Popen') as popen, \
-                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(cli.main(['start', *argv]), 0)
-            popen.assert_not_called()
-            self.assertEqual(out.getvalue(), 'already running\n')
-            if warned:
-                self.assertIn(f'{warned} ignored', err.getvalue())
-            else:
-                self.assertEqual(err.getvalue(), '')
-
-    def test_stop_allows_hung_cleanup_to_finish(self):
+    def test_sigterm_ends_a_running_loop_despite_a_hung_cleanup(self):
         markers = os.path.join(self.tmp.name, 'cleanup')
         sh = shutil.which('sh')
         sleep = shutil.which('sleep')
@@ -1434,162 +1331,19 @@ class StartStopTest(TempState):
                         handle.write('time.sleep(30)\n')
             os.chmod(path, 0o700)
 
-        self.assertGreater(cli.STOP_TIMEOUT, notify.CLEANUP_TIMEOUT + collectors.CODEX_EXIT_TIMEOUT)
         env = dict(os.environ, PATH=self.tmp.name, CODEX_HOME=self.tmp.name)
         daemon = self.spawn(RUN_DAEMON, [], env=env)
-        with mock.patch.object(cli, 'STOP_TIMEOUT', 2):
-            self.assertEqual(self.quiet(cli.cmd_stop), (0, 'stopped\n'))
+        self.assertEqual(cli.running_pid(self.state), daemon.pid)
+        daemon.terminate()
         self.assertEqual(daemon.wait(5), 0)
         with open(markers) as handle:
             self.assertEqual(handle.read().splitlines(), ['termux-notification-remove'])
         self.assertFalse(cli.lock_held(self.state))
         self.assertFalse(os.path.exists(os.path.join(self.state, 'run.pid')))
 
-
-class StartCommandTest(TempState):
-    def start(self, *argv, available=True):
-        with mock.patch.object(notify, 'available', return_value=available), \
-                mock.patch.object(cli.subprocess, 'Popen') as popen, \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
-            code = cli.main(['start', *argv])
-        return code, popen, err.getvalue()
-
-    def test_missing_notification_tool_fails_before_spawning(self):
-        code, popen, err = self.start(available=False)
-        self.assertEqual(code, 1)
-        self.assertIn('termux-notification not found', err)
-        popen.assert_not_called()
-
-    def test_invalid_notify_backend_fails_before_spawning(self):
-        with mock.patch.dict(os.environ, {'AI_USAGES_NOTIFY': 'bogus'}), \
-                mock.patch.object(cli.subprocess, 'Popen') as popen, \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
-            code = cli.main(['start'])
-        self.assertEqual(code, 1)
-        self.assertIn('unknown AI_USAGES_NOTIFY', err.getvalue())
-        popen.assert_not_called()
-
     def test_darwin_missing_notification_hints_menubar(self):
         with mock.patch.object(cli.sys, 'platform', 'darwin'):
-            code, popen, err = self.start(available=False)
-        self.assertEqual(code, 1)
-        self.assertIn('AI_USAGES_NOTIFY=menubar', err)
-        popen.assert_not_called()
-
-    def test_spawns_in_state_directory_with_intervals(self):
-        code, popen, _ = self.start('--interval', '20', '--poll-interval', '0')
-        self.assertEqual(code, 0)
-        command = popen.call_args.args[0]
-        self.assertEqual(command[-5:], ['run', '--interval', '20', '--poll-interval', '0'])
-        self.assertEqual(popen.call_args.kwargs['cwd'], self.state)
-
-    def test_large_log_is_rotated(self):
-        log = os.path.join(self.state, 'run.log')
-        with open(log, 'w') as handle:
-            handle.write('x' * (cli.LOG_LIMIT + 1))
-        self.start()
-        self.assertEqual(os.path.getsize(log + '.1'), cli.LOG_LIMIT + 1)
-        self.assertEqual(os.path.getsize(log), 0)
-
-    def test_relative_state_and_path_are_resolved_for_daemon(self):
-        home = os.path.realpath(self.tmp.name)  # what abspath() sees after the chdir
-        state, bin_dir = os.path.join(home, 'state'), os.path.join(home, 'bin')
-        os.makedirs(bin_dir)
-        stub = os.path.join(bin_dir, 'termux-notification')
-        with open(stub, 'w') as handle:
-            handle.write('#!/bin/sh\n')
-        os.chmod(stub, 0o755)
-        cwd = os.getcwd()
-        self.addCleanup(os.chdir, cwd)
-        os.chdir(home)
-        with mock.patch.dict(os.environ, {'AI_USAGES_STATE': 'state', 'CODEX_HOME': 'profile',
-                                          'PATH': 'bin' + os.pathsep}), \
-                mock.patch.object(cli.subprocess, 'Popen') as popen, redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(['start']), 0)  # the real termux-notification lookup finds bin/
-        kwargs = popen.call_args.kwargs
-        self.assertEqual(kwargs['cwd'], state)
-        self.assertEqual(kwargs['env']['AI_USAGES_STATE'], state)
-        self.assertEqual(kwargs['env']['CODEX_HOME'], os.path.join(home, 'profile'))
-        self.assertEqual(kwargs['env']['PATH'].split(os.pathsep), [bin_dir, home])
-        self.assertEqual(kwargs['pass_fds'], (int(kwargs['env'][cli.RUN_LOCK_FD]),))
-        os.chdir(state)  # where the daemon runs
-        self.assertEqual(shutil.which('termux-notification', path=kwargs['env']['PATH']), stub)
-
-    def test_delayed_daemon_handoff_blocks_start_and_rotates_live_log(self):
-        log = os.path.join(self.state, 'run.log')
-        gate = os.path.join(self.state, 'gate')
-        with open(log, 'w') as handle:
-            handle.write('x' * (cli.LOG_LIMIT + 1))
-        entry = os.path.join(self.tmp.name, 'delayed.py')
-        with open(entry, 'w') as handle:
-            handle.write(f"""import os, sys, time
-sys.path.insert(0, {os.path.join(ROOT, 'src')!r})
-from ai_usages import __main__ as cli
-lock = int(os.environ[cli.RUN_LOCK_FD])
-until = time.monotonic() + 15
-while not os.path.exists({gate!r}):
-    if time.monotonic() > until:
-        raise RuntimeError('test never opened the startup gate')
-    time.sleep(0.01)
-cli.notify.available = lambda: True
-cli.notify.remove = lambda: None
-rotate = cli.rotate_daemon_log
-def marked_rotation(state):
-    rotate(state)
-    print('stdout after rotation', flush=True)
-def tick(*args):
-    assert not os.get_inheritable(lock)
-    assert cli.RUN_LOCK_FD not in os.environ
-    raise RuntimeError('next log entry')
-cli.rotate_daemon_log = marked_rotation
-cli.tick = tick
-sys.exit(cli.main())
-""")
-        launched = []
-        popen = subprocess.Popen
-
-        def spawn(*args, **kwargs):
-            child = popen(*args, **kwargs)
-            launched.append(child)
-
-            def cleanup():
-                if child.poll() is None:
-                    child.kill()
-                child.wait(timeout=5)
-
-            self.addCleanup(cleanup)
-            return child
-
-        with mock.patch.object(cli, 'ENTRY', entry), mock.patch.object(notify, 'available', return_value=True), \
-                mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(cli.main(['start', '--poll-interval', '0']), 0)
-            self.assertTrue(cli.lock_held(self.state))  # launcher exited, child is still waiting
-            self.assertIsNone(cli.running_pid(self.state))
-            with open(log, 'a') as handle:
-                handle.write('y' * (cli.LOG_LIMIT + 1))
-            self.assertEqual(cli.main(['start', '--poll-interval', '180']), 1)
-        self.assertIn('busy starting or stopping', err.getvalue())
-        self.assertEqual(len(launched), 1)
-        self.assertEqual(read(log + '.1'), 'x' * (cli.LOG_LIMIT + 1))
-        self.assertEqual(os.path.getsize(log), cli.LOG_LIMIT + 1)
-
-        with open(gate, 'w'):
-            pass
-        until = time.monotonic() + 5
-        while time.monotonic() < until:
-            with suppress(FileNotFoundError):
-                if 'RuntimeError: next log entry' in read(log):
-                    break
-            time.sleep(0.02)
-        self.assertIn('RuntimeError: next log entry', read(log))
-        self.assertIn('stdout after rotation', read(log))
-        self.assertEqual(read(log + '.1'), 'y' * (cli.LOG_LIMIT + 1))
-        with redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(cli.main(['stop']), 0)
-        self.assertEqual(out.getvalue(), 'stopped\n')
-        self.assertEqual(launched[0].wait(timeout=5), 0)
-        self.assertFalse(cli.lock_held(self.state))
+            self.assertIn('AI_USAGES_NOTIFY=menubar', cli.no_notification_message())
 
     def test_launchd_run_rotates_log_at_startup_and_while_running(self):
         log = os.path.join(self.state, 'run.log')
@@ -1634,39 +1388,8 @@ sys.exit(cli.main(['run', '--launchd', '--interval', '1', '--poll-interval', '0'
         child.send_signal(signal.SIGTERM)
         self.assertEqual(child.wait(timeout=10), 0)
 
-    def test_start_releases_reservation_after_spawn_failure_or_early_child_exit(self):
-        with mock.patch.object(notify, 'available', return_value=True), \
-                mock.patch.object(cli.subprocess, 'Popen', side_effect=OSError('spawn failed')), \
-                redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(cli.main(['start']), 1)
-        self.assertIn('spawn failed', err.getvalue())
-        self.assertFalse(cli.lock_held(self.state))
-
-        entry = os.path.join(self.tmp.name, 'early-exit.py')
-        with open(entry, 'w') as handle:
-            handle.write('raise SystemExit(2)\n')
-        children = []
-        popen = subprocess.Popen
-
-        def spawn(*args, **kwargs):
-            child = popen(*args, **kwargs)
-            children.append(child)
-            return child
-
-        with mock.patch.object(cli, 'ENTRY', entry), mock.patch.object(notify, 'available', return_value=True), \
-                mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(['start']), 0)
-        child = children[0]
-        try:
-            self.assertEqual(child.wait(timeout=5), 2)
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=5)
-        self.assertFalse(cli.lock_held(self.state))
-
     def test_non_integer_interval_message(self):
-        for argv in (['start', '--interval', '1.5'], ['run', '--poll-interval', 'abc']):
+        for argv in (['run', '--interval', '1.5'], ['run', '--poll-interval', 'abc']):
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as raised, \
                     redirect_stderr(io.StringIO()) as err:
                 cli.main(argv)
@@ -1677,7 +1400,7 @@ sys.exit(cli.main(['run', '--launchd', '--interval', '1', '--poll-interval', '0'
     def test_rejects_bad_intervals_and_shows_version(self):
         for argv in (['--interval', '0'], ['--poll-interval', '-1']):
             with self.subTest(argv=argv), self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-                cli.main(['start', *argv])
+                cli.main(['run', *argv])
         with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()) as out:
             cli.main(['--version'])
         self.assertEqual(out.getvalue().strip(), f'ai-usages {collectors.__version__}')
