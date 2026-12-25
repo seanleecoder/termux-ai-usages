@@ -20,7 +20,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 
-from ai_usages import __main__ as cli, claude_tee, collectors, notify  # noqa: E402
+from ai_usages import __main__ as cli, agy_statusline, claude_tee, collectors, notify  # noqa: E402
 from ai_usages.state import read_json  # noqa: E402
 
 NOW = 1_796_540_000.0
@@ -901,6 +901,7 @@ class AntigravityStatuslineTest(TempState):
     def test_statusline_written_during_the_poll_is_used(self):
         self.write_statusline(NOW + 5)  # saved while Claude and Codex were being read
         agy, run = self.agy()
+        agy.clock = lambda: NOW + 6
         self.assertEqual(agy.collect(NOW)[0]['captured_at'], NOW + 5)
         run.assert_not_called()
 
@@ -912,6 +913,213 @@ class AntigravityStatuslineTest(TempState):
         self.assertEqual(agy.collect(NOW, force=True)[0]['captured_at'], NOW - 600)
         self.assertEqual(agy.collect(NOW + 30)[0]['captured_at'], NOW - 600)
         run.assert_not_called()
+
+
+class AntigravitySyncTest(TempState):
+    RESET = '2026-12-06T12:03:50Z'
+
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.state, 'agy-live.json')
+        self.agy, self.run = self.client()
+
+    def client(self):
+        agy = collectors.Antigravity(command=['fake-agy'], state=self.state)
+        run = self.enterContext(mock.patch.object(agy, 'run', return_value=self.live(30)))
+        return agy, run
+
+    def live(self, used):
+        return collectors.agy_windows(AGY_OUTPUT.replace('98%', f'{100-used}%')), None
+
+    def draw(self, at, used, reset=RESET, weekly=None):
+        quota = {'gemini-5h': {'remaining_fraction': 1 - used / 100, 'reset_time': reset,
+                               'reset_in_seconds': 600}}
+        if weekly is not None:
+            quota['gemini-weekly'] = {'remaining_fraction': 1 - weekly / 100}
+        agy_statusline.save({'quota': quota}, NOW + at)
+
+    def check(self, offset, used, stamp, force=False, client=None):
+        provider, = (client or self.agy).collect(NOW + offset, force=force)
+        self.assertAlmostEqual(provider['windows'][0]['used'], used)
+        self.assertEqual(provider['captured_at'], NOW + stamp)
+        return provider
+
+    def test_overlapping_write_cannot_undo_refresh_even_after_redraw(self):
+        clock = [NOW + 5]
+        self.agy.clock = lambda: clock[0]
+        self.draw(3, 12)  # after tick start, during other providers
+
+        def slow_poll(command):
+            self.draw(10, 10)
+            clock[0] = NOW + 40
+            return self.live(30)
+
+        self.run.side_effect = slow_poll
+        self.check(0, 30, 40, force=True)
+        clock[0] = NOW + 70
+        self.check(70, 30, 40)
+        self.draw(80, 10, '2026-12-06T12:03:51Z')
+        clock[0] = NOW + 90
+        self.check(90, 30, 40)
+        self.assertEqual(self.run.call_count, 1)
+
+    def test_steady_redraws_expire_into_idle_schedule(self):
+        self.draw(-1, 10)
+        attempts = []
+        for offset in range(0, 4501, 30):
+            calls = self.run.call_count
+            self.draw(offset, 10, self.RESET if offset % 60 else None)
+            p, = self.agy.collect(NOW + offset, force=not offset)
+            if calls != self.run.call_count:
+                attempts.append(offset)
+            self.assertEqual(p['windows'][0]['used'], 30)
+            self.assertEqual(p['captured_at'], NOW + attempts[-1])
+        self.assertEqual(attempts, [0, 180, 540, 1260, 2700, 4500])
+
+    def test_conflicting_sessions_do_not_count_as_activity(self):
+        self.draw(-5, 30)
+        self.run.return_value = self.live(32)
+        self.check(0, 32, 0, force=True)
+        for offset in range(30, 540, 30):
+            self.draw(offset, 30 if offset % 60 else 10, weekly=40)
+            p = self.check(offset, 32, 0 if offset < 180 else 180)
+            self.assertEqual(p['windows'][1]['used'], 0)
+        self.run.return_value = self.live(8)
+        self.check(540, 8, 540)
+        self.assertEqual(self.run.call_count, 3)
+        self.draw(550, 7)  # rounding allowance
+        self.check(560, 7, 550)
+        self.draw(570, 15)
+        self.check(580, 15, 570)
+        self.draw(590, 1, '2026-12-06T17:03:50Z')
+        self.check(600, 1, 590)
+
+    def test_changing_sessions_cannot_starve_validation_even_after_failure(self):
+        self.run.return_value = None, 'timeout'
+        attempts = []
+        for offset in range(0, 5401, 30):
+            before = self.run.call_count
+            used = 30 if offset % 60 else 35
+            self.draw(offset, used)
+            self.check(offset, used, offset, force=offset == 3600)
+            if before != self.run.call_count:
+                attempts.append(offset)
+        self.assertEqual(attempts, [1800, 3600, 5400])
+
+    def test_failure_rechecks_hook_but_redraw_does_not_clear_error(self):
+        def failed(command):
+            self.draw(5, 10)
+            return None, 'timeout'
+        self.run.side_effect = failed
+        self.agy.clock = lambda: NOW + 10
+        self.assertEqual(self.check(0, 10, 5, force=True)['note'], 'timeout')
+        self.agy.clock = None
+        self.draw(20, 10)
+        self.assertEqual(self.check(30, 10, 5)['note'], 'timeout')
+        self.draw(40, 20)
+        self.assertIsNone(self.check(60, 20, 40)['note'])
+
+    def test_status_poll_is_shared_once_without_resetting_backoff(self):
+        for offset in (0, 180, 540):
+            self.agy.collect(NOW + offset, force=not offset)
+        status, poll = self.client()
+        poll.return_value = self.live(20)
+        self.check(600, 20, 600, force=True, client=status)
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        self.assertEqual(set(read_json(self.path)), {'captured_at', '5h', '7d'})
+        self.assertEqual(set(read_json(self.path)['5h']), {'used', 'resets_at'})
+        self.check(630, 20, 600)
+        self.check(1319, 20, 600)
+        self.assertEqual(self.run.call_count, 3)
+        self.check(1320, 30, 1320)
+        restarted, run = self.client()
+        self.check(1350, 30, 1320, client=restarted)
+        run.assert_not_called()
+
+    def test_newer_shared_success_wins_if_older_writer_is_delayed(self):
+        status, poll = self.client()
+        poll.return_value = self.live(22)
+        clock = [NOW]
+        self.agy.clock = lambda: clock[0]
+        publish = self.agy.publish
+
+        def delayed(provider, read_clock):
+            self.assertEqual(provider['captured_at'], NOW)
+            self.check(5, 22, 5, force=True, client=status)
+            clock[0] = NOW + 10
+            return publish(provider, read_clock)
+
+        with mock.patch.object(self.agy, 'publish', side_effect=delayed):
+            self.check(0, 22, 5, force=True)
+        self.assertEqual(read_json(self.path)['5h']['used'], 22)
+        self.agy.clock = None
+        self.check(184, 22, 5)
+        self.run.assert_called_once()
+
+    def test_stale_fallback_and_shared_result_do_not_hide_later_failure(self):
+        self.draw(-600, 10)
+        self.run.return_value = None, 'timeout'
+        self.assertEqual(self.check(0, 10, -600)['note'], 'timeout')
+        self.run.assert_called_once()
+        status, _ = self.client()
+        self.check(5, 30, 5, force=True, client=status)
+        self.assertIsNone(self.check(30, 30, 5)['note'])
+        self.assertEqual(self.check(60, 30, 5, force=True)['note'], 'timeout')
+        self.assertEqual(self.check(90, 30, 5)['note'], 'timeout')
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_expired_redraw_rejected_and_rollover_accepted(self):
+        self.check(0, 30, 0, force=True)
+        self.draw(5, 92, '2026-12-06T06:53:20Z')
+        self.check(10, 30, 0)
+        self.draw(20, 90, '2026-12-06T12:03:50Z')
+        self.check(30, 90, 20)
+        self.draw(40, 10, '2026-12-06T12:03:51Z')
+        self.check(50, 90, 20)  # keep the last accepted hook, not the live floor
+        self.draw(60, 1, '2026-12-06T17:03:50Z')
+        self.check(70, 1, 60)
+        self.run.assert_called_once()
+
+    def test_continuous_updates_respect_long_poll_interval(self):
+        self.agy.every = 3600
+        self.check(0, 30, 0, force=True)
+        for offset in (60, 1800, 3599):
+            self.draw(offset, 30 + offset / 100)
+            self.check(offset, 30 + offset / 100, offset)
+        self.run.assert_called_once()
+        self.draw(3600, 70)
+        self.check(3600, 30, 3600)
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_corrupt_and_future_cache_repaired_and_clock_rollback_repolls(self):
+        for offset, stamp, value in [(0, NOW - 1, True), (1, NOW + 300, 40)]:
+            with open(self.path, 'w') as handle:
+                json.dump({'captured_at': stamp, '5h': {'used': value, 'resets_at': None}}, handle)
+            agy, run = self.client()
+            self.check(offset, 30, offset, client=agy)
+            run.assert_called_once()
+            self.assertEqual(read_json(self.path)['captured_at'], NOW + offset)
+        self.draw(300, 80)
+        self.check(-60, 30, -60, client=agy)
+        self.assertEqual(run.call_count, 2)
+
+    def test_failed_cache_write_keeps_in_memory_success(self):
+        with mock.patch.object(collectors, 'write_json', side_effect=OSError):
+            self.check(0, 30, 0, force=True)
+        self.check(30, 30, 0)
+        self.assertFalse(os.path.exists(self.path))
+        self.run.assert_called_once()
+
+    def test_hook_only_does_not_use_live_cache_or_guard(self):
+        self.check(0, 30, 0, force=True)
+        self.draw(1, 10)
+        self.agy.every = 0
+        self.check(30, 10, 1, force=True)
+        self.draw(40, 5)
+        self.agy.every = 180
+        with mock.patch.object(self.agy, 'command_line', return_value=None):
+            self.check(60, 5, 40, force=True)
+        self.run.assert_called_once()
 
 
 class MissingCliTest(TempState):
@@ -926,7 +1134,8 @@ class MissingCliTest(TempState):
         self.enterContext(mock.patch.dict(os.environ, {'HOME': self.home, 'PATH': os.path.join(self.tmp.name, 'none')}))
 
     def collect(self):
-        return collectors.Collector(self.state, codex_home=self.codex_home).collect(NOW, force=True)
+        with mock.patch.object(collectors.time, 'time', return_value=NOW):
+            return collectors.Collector(self.state, codex_home=self.codex_home).collect(NOW, force=True)
 
     def test_nothing_installed_shows_one_hint(self):
         self.assertEqual(self.collect(), [])

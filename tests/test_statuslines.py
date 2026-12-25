@@ -1,3 +1,4 @@
+import fcntl
 import io
 import json
 import os
@@ -89,6 +90,48 @@ class AgyStatuslineTest(unittest.TestCase):
         self.assertNotIn('drop me', text)
         self.assertEqual(json.loads(text)['quota'], {'gemini-weekly': {'remaining_fraction': 0.5,
                                                                        'reset_time': '2026-12-13T07:03:50Z'}})
+
+    def test_redraws_keep_original_stamp_and_reset(self):
+        path = os.path.join(self.tmp.name, 'agy-statusline.json')
+        bucket = {'remaining_fraction': 0.25, 'reset_time': '2030-01-01T00:00:00Z', 'reset_in_seconds': 100}
+        payload = agy_payload(**{'gemini-5h': bucket})
+        agy_statusline.save(payload, 100)
+        original = read(path)
+        for reset in ('2030-01-01T00:00:01Z', '2030-01-01T00:01:00Z', None):
+            bucket.update(reset_time=reset, reset_in_seconds=50)
+            payload['quota']['other'] = {'remaining_fraction': 0.3}
+            agy_statusline.save(payload, 150)
+            self.assertEqual(read(path), original)
+        bucket['reset_time'] = '2030-01-01T00:01:01Z'  # tolerance doesn't slide
+        agy_statusline.save(payload, 160)
+        self.assertEqual(read_json(path)['captured_at'], 160)
+        for bad in ({'other': {}}, {'gemini-5h': {'remaining_fraction': float('nan')}}):
+            agy_statusline.save(agy_payload(**bad), 170)
+            self.assertEqual(read_json(path)['captured_at'], 160)
+        bucket['remaining_fraction'] = 0.9
+        agy_statusline.save(payload, 180)
+        self.assertEqual(read_json(path)['captured_at'], 180)
+        agy_statusline.save(payload, 100)  # repair a now-future capture
+        self.assertEqual(read_json(path)['captured_at'], 100)
+
+    def test_relative_redraw_cannot_extend_window_but_absolute_rollover_can(self):
+        path = os.path.join(self.tmp.name, 'agy-statusline.json')
+        bucket = {'remaining_fraction': 0.25, 'reset_in_seconds': 30}
+        payload = agy_payload(**{'gemini-5h': bucket})
+        agy_statusline.save(payload, 100)
+        agy_statusline.save(payload, 200)
+        self.assertEqual(read_json(path)['captured_at'], 100)
+        bucket['reset_time'] = '2030-01-01T00:00:00Z'
+        agy_statusline.save(payload, 210)
+        self.assertEqual(read_json(path)['captured_at'], 210)
+        self.assertIn('↻1h00m', agy_statusline.render(payload, 1893452400))
+
+    def test_busy_lock_still_renders(self):
+        with open(os.path.join(self.tmp.name, 'agy.lock'), 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.run_script(agy_payload(**{'gemini-5h': {'remaining_fraction': 0.9}}))
+        self.assertIn('5h 10%', result.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, 'agy-statusline.json')))
 
 
 CODEX_TOML = '''model = "m"
