@@ -109,8 +109,10 @@ override the status lines still show, but save no usage.
 
 ## Troubleshooting
 
-- `ai-usages status` prints what the notification would show, with each
-  tool's note.
+- `ai-usages status` requests fresh readings and prints each tool's note.
+  The notifier picks up a successful agy poll on its next tick when live
+  reads are enabled and both use the same state directory. Unchanged agy
+  redraws now follow the [idle polling schedule](docs/sources.md#antigravity).
 - A supervised notifier logs its errors to `$PREFIX/var/log/sv/ai-usages/current`,
   the macOS LaunchAgent to `~/.local/state/ai-usages/run.log`.
 - No notification: check that `termux-notification --content test` shows one.

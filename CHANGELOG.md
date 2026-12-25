@@ -11,6 +11,11 @@
   LaunchAgent (stop it with `launchctl bootout`), or `ai-usages run` in a terminal.
 - Grok Build support is removed: `grok` is no longer run and its usage is no longer
   shown.
+- Antigravity live readings are shared between `ai-usages status` and the
+  notifier in `agy-live.json`. Refresh takes precedence over overlapping
+  session writes. Unchanged redraws keep their age and follow idle backoff.
+  Even continuously changing sessions get a live check every 30 minutes by
+  default. A lower reading for the same window may wait for live confirmation.
 - Claude usage that drops before its reset now shows on the next live poll
   instead of staying at the old high. Live readings are kept in the new
   `claude-live.json`, so a restart or failed polls do not bring the old high

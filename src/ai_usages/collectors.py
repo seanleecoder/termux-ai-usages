@@ -20,8 +20,7 @@ import signal
 import subprocess
 import time
 
-from . import __version__
-from .agy_statusline import window_of
+from . import __version__, agy_statusline
 from .claude_tee import SAME_WINDOW, WINDOWS, known as finite, merge_window, reading
 from .notify import usage_text
 from .state import child_env, read_json, write_json
@@ -657,81 +656,99 @@ class Codex:
 
 # Antigravity ---------------------------------------------------------------
 
-# Only the Gemini quota is shown; other groups (e.g. "Claude and GPT models") are skipped.
-AGY_GROUPS = {'Gemini Models': ('agy', 'AGY')}
+AGY_IDLE_CAP = 30 * 60
+
+
+def agy_unknown(note='no data yet'):
+    return {'id': 'agy', 'name': 'AGY', 'captured_at': None, 'windows': [], 'note': note}
+
+
+def agy_provider(windows, captured):
+    """Reconstruct display data from known Gemini windows only."""
+    rows = [{'label': label, 'used': windows[label]['used'], 'resets_at': windows[label]['resets_at']}
+            for label in agy_statusline.LABELS if label in windows]
+    if rows:
+        return {'id': 'agy', 'name': 'AGY', 'captured_at': captured, 'windows': rows, 'note': None}
+    return None
 
 
 def agy_windows(text):
     """Providers from `agy -p /usage` lines: group, window, percent REMAINING, reset time."""
-    providers = {}
+    windows = {}
     for line in text.splitlines():
         fields = [field.strip() for field in line.split('\t')]
-        if len(fields) != 4 or not fields[2].endswith('%'):
+        if len(fields) != 4 or fields[0] != 'Gemini Models' or not fields[2].endswith('%'):
             continue
-        group, label, remaining, reset = fields
+        _, label, remaining, reset = fields
         try:
-            used = max(0.0, 100.0 - float(remaining[:-1]))
+            used = 100.0 - float(remaining[:-1])
         except ValueError:
             continue
-        if group not in AGY_GROUPS:
+        if not 0 <= used <= 100:
             continue
-        ident, name = AGY_GROUPS[group]
         if 'Five Hour' in label:
             short = '5h'
         elif 'Weekly' in label:
             short = '7d'
         else:
-            short = label.replace(' Limit Remaining', '')
-        resets_at = iso_epoch(reset)
-        if resets_at is not None and resets_at < 86400:  # agy prints 1970 for a window not yet started
-            resets_at = None
-        provider = providers.setdefault(ident, {'id': ident, 'name': name, 'captured_at': None, 'windows': [], 'note': None})
-        provider['windows'].append({'label': short, 'used': used, 'resets_at': resets_at})
-    for provider in providers.values():
-        provider['windows'].sort(key=lambda w: {'5h': 0, '7d': 1}.get(w['label'], 2))
-    return list(providers.values())
+            continue
+        windows[short] = {'used': used, 'resets_at': agy_statusline.absolute_reset(reset)}
+    return [agy_provider(windows, None)] if windows else []
 
 
 def agy_statusline_provider(record):
     """The Gemini provider from <state>/agy-statusline.json (saved by agy_statusline.py), or None."""
-    if not isinstance(record, dict) or not known(record.get('captured_at')) or not isinstance(record.get('quota'), dict):
+    if not isinstance(record, dict) or not finite(record.get('captured_at')) or record['captured_at'] < 0:
         return None
     captured = record['captured_at']
-    windows = []
-    for bucket_id, bucket in record['quota'].items():
-        if not isinstance(bucket, dict) or 'gemini' not in str(bucket_id).lower() or bucket.get('disabled') is True:
-            continue
-        label, fraction = window_of(str(bucket_id)), bucket.get('remaining_fraction')
-        if label is None or not known(fraction):
-            continue
-        left = bucket.get('reset_in_seconds')
-        windows.append({'label': label, 'used': max(0.0, min(100.0, (1 - fraction) * 100)),
-                        'resets_at': captured + left if known(left) and left > 0 else None})
-    if not windows:
+    return agy_provider(agy_statusline.buckets(record, captured), captured)
+
+
+def agy_live_provider(record, now):
+    """Only a complete, validated live record may displace an in-memory success."""
+    if not isinstance(record, dict) or not finite(record.get('captured_at')) or not 0 <= record['captured_at'] <= now:
         return None
-    windows.sort(key=lambda w: {'5h': 0, '7d': 1}.get(w['label'], 2))
-    return {'id': 'agy', 'name': 'AGY', 'captured_at': captured, 'windows': windows, 'note': None}
+    for label, window in record.items():
+        if label == 'captured_at':
+            continue
+        if label not in agy_statusline.LABELS or not isinstance(window, dict) or set(window) != {'used', 'resets_at'}:
+            return None
+        if not finite(window['used']) or not 0 <= window['used'] <= 100:
+            return None
+        reset = window['resets_at']
+        if reset is not None and (not finite(reset) or reset <= 0):
+            return None
+    return agy_provider(record, record['captured_at'])
 
 
-AGY_IDLE_CAP = 30 * 60
+def agy_conflict(hook, live, now):
+    """A redraw cannot confirm a same-window drop. One timestamp covers both windows."""
+    confirmed = {w['label']: w for w in live['windows']}
+    for window in hook['windows']:
+        prior = confirmed.get(window['label'])
+        reset = window['resets_at']
+        if not prior or reset is None or prior['resets_at'] is None:
+            continue
+        if reset <= now and reset < prior['resets_at']:
+            return True
+        if (prior['resets_at'] > now and abs(reset - prior['resets_at']) <= agy_statusline.RESET_TOLERANCE
+                and round(prior['used'] - window['used'], 10) > 1):
+            return True
+    return False
 
 
 class Antigravity:
-    """Antigravity's Gemini usage, from the cheapest fresh source.
+    """Combine the last successful Gemini poll and later, non-conflicting session changes."""
 
-    While an agy session runs, its status line saves the quota (agy-statusline.json);
-    that is used when it is at most `every` seconds old. Otherwise `agy -p /usage`
-    backs off between idle attempts, including failures. Only fresh session data
-    resets that delay. Forced refresh bypasses the wait. With `every` 0 even
-    a forced refresh reads only the saved status line, at any age.
-    """
-
-    def __init__(self, every=180, command=None, timeout=60, state=None):
+    def __init__(self, every=180, command=None, timeout=60, state=None, clock=None):
         self.every, self.timeout, self.state = every, timeout, state
         self.command = list(command) if command else None
+        self.clock = clock
+        self.live_path = os.path.join(state, 'agy-live.json') if state else None
+        self.live = self.hook = None
         self.checked_at = None
+        self.started_at = None
         self.idle_delay = 0
-        self.providers = []
         self.error = None
 
     def command_line(self):
@@ -757,54 +774,113 @@ class Antigravity:
             return None, f'agy /usage gave no usage (exit {result.returncode})'
         return providers, None
 
-    def from_statusline(self, now, any_age=False):
+    def from_statusline(self, now):
         if not self.state:
             return None
         provider = agy_statusline_provider(read_json(os.path.join(self.state, 'agy-statusline.json')))
-        if provider is None:
-            return None
-        # No lower bound: a record written while Claude and Codex were being read is newer than `now`.
-        if self.every and not any_age and now - provider['captured_at'] > self.every:
+        if provider and provider['captured_at'] > now:
             return None
         return provider
 
-    def collect(self, now, force=False):
-        """The Gemini provider in a list; an empty list when agy is not installed and has saved nothing."""
-        command = self.command_line()
-        if command is None:  # nothing to run: the saved status line is the only source, at any age
-            fresh = self.from_statusline(now, any_age=True)
-            self.error = None
-            if fresh is not None and (not self.providers or fresh['captured_at'] >= self.providers[0]['captured_at']):
-                self.providers = [fresh]
-            return self.providers
-        fresh = self.from_statusline(now)
-        if fresh is not None:
-            self.idle_delay = 0
-            current = self.providers[0]['captured_at'] if self.providers else None
-            if current is None or fresh['captured_at'] >= current:
-                self.providers, self.error = [fresh], None
+    def saved_live(self, now):
+        return agy_live_provider(read_json(self.live_path), now) if self.live_path else None
 
-        # The daemon also forces its first tick. Neither that tick nor a manual
-        # refresh is evidence of session activity or another idle interval.
-        delay = max(self.every, self.idle_delay)
-        due = self.checked_at is None or now < self.checked_at or now - self.checked_at >= delay
-        if self.every and (force or (fresh is None and due)):
-            if not force:
-                self.idle_delay = max(self.every, min(2 * self.idle_delay, AGY_IDLE_CAP))
-            else:
-                self.idle_delay = delay
-            self.checked_at = now
-            providers, self.error = self.run(command)
+    def publish(self, provider, clock):
+        """Compare under the lock, never holding it while agy runs."""
+        if not self.live_path:
+            return provider
+        try:
+            with open(os.path.join(self.state, 'agy.lock'), 'a') as lock:
+                if not agy_statusline.try_lock(lock):
+                    return provider
+                saved = self.saved_live(clock())
+                if saved and saved['captured_at'] >= provider['captured_at']:
+                    return saved
+                record = {'captured_at': provider['captured_at']}
+                for window in provider['windows']:
+                    if window['label'] in agy_statusline.LABELS:
+                        record[window['label']] = {k: window[k] for k in ('used', 'resets_at')}
+                write_json(self.live_path, record)
+        except OSError:
+            pass  # the session still has the live result
+        return provider
+
+    def update(self, now, live):
+        """A live success wins through completion, including ties with a hook write."""
+        if live and (not self.live or live['captured_at'] > self.live['captured_at']):
+            self.live = live
+            if self.checked_at is None or live['captured_at'] > self.checked_at:
+                # A poll by another process moves the wait just like Refresh.
+                self.checked_at, self.error = live['captured_at'], None
+                self.idle_delay = max(self.every, self.idle_delay)
+            if self.hook and (self.hook['captured_at'] <= live['captured_at'] or agy_conflict(self.hook, live, now)):
+                self.hook = None
+
+        hook = self.from_statusline(now)
+        current = self.hook or self.live
+        if not hook or (current and hook['captured_at'] <= current['captured_at']):
+            return
+        if self.live and agy_conflict(hook, self.live, now):
+            return
+        self.hook = hook
+        if self.checked_at is None or hook['captured_at'] > self.checked_at:
+            self.error = None
+        if now - hook['captured_at'] <= self.every:
+            self.idle_delay = 0
+
+    def discard_future(self, now):
+        """A wall-clock rollback must not freeze the schedule or the selected reading."""
+        if self.started_at is None or self.started_at > now:
+            self.started_at = now
+        if self.checked_at is not None and self.checked_at > now:
+            self.checked_at = self.error = None
+            self.idle_delay = 0
+        if self.live and self.live['captured_at'] > now:
+            self.live = None
+        if self.hook and self.hook['captured_at'] > now:
+            self.hook = None
+
+    def due(self, now):
+        """Even continuously changing sessions get one validation per idle cap."""
+        anchor = self.checked_at if self.checked_at is not None else self.started_at
+        if now - anchor >= max(self.every, AGY_IDLE_CAP):
+            return True
+        if self.hook and now - self.hook['captured_at'] <= self.every:
+            return False
+        return self.checked_at is None or now - self.checked_at >= max(self.every, self.idle_delay)
+
+    def collect(self, now, force=False):
+        """`now` is the tick start; the daemon clock also accounts for time spent in CLIs."""
+        clock = self.clock or (lambda: now)
+        at = clock()
+        command = self.command_line()
+        if not self.every or command is None:
+            hook = self.from_statusline(at)
+            if hook:
+                return [hook]
+            return [] if command is None else [agy_unknown()]
+
+        self.discard_future(at)
+        self.update(at, self.saved_live(at))
+        if force or self.due(at):
+            # Startup and manual Refresh move the next wait without escalating it.
+            delay = self.idle_delay if force else min(2 * self.idle_delay, AGY_IDLE_CAP)
+            self.idle_delay = max(self.every, delay)
+            providers, error = self.run(command)
+            self.checked_at = clock()
+            if self.checked_at < at:
+                self.discard_future(self.checked_at)
+            self.error = error
             if providers:
-                for provider in providers:
-                    provider['captured_at'] = now
-                self.providers = providers
-        if not self.providers:
-            return [{'id': 'agy', 'name': 'AGY', 'captured_at': None, 'windows': [],
-                     'note': self.error or 'no data yet'}]
-        if self.error:
-            return [dict(provider, note=self.error) for provider in self.providers]
-        return self.providers
+                saved = self.publish(dict(providers[0], captured_at=self.checked_at), clock)
+            else:
+                saved = self.saved_live(clock())
+            self.update(clock(), saved)
+
+        current = self.hook or self.live
+        if not current:
+            return [agy_unknown(self.error or 'no data yet')]
+        return [dict(current, note=self.error)]
 
 
 class Collector:
@@ -812,7 +888,7 @@ class Collector:
         self.state = state
         self.claude = Claude(state)
         self.codex = Codex(codex_home, state=state)
-        self.agy = agy or Antigravity(state=state)
+        self.agy = agy or Antigravity(state=state, clock=time.time)
 
     def collect(self, now=None, force=False):
         """Every provider in display order, without the tools that are not installed and have no data."""

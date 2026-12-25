@@ -8,12 +8,37 @@
 | Codex | `account/rateLimits/read` via `codex app-server` every 3 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
 | Antigravity | Gemini quota from the agy status line or `agy -p /usage` with idle backoff (no conversation is saved) | on a fresh status line or successful poll |
 
-The daemon checks the agy status line on each local tick. Without a fresh
-reading, the default waits between live agy polls are 3, 6, 12, 24 and then
-30 minutes, including after failures. A configured base interval above 30
-minutes is preserved. A fresh status line resets the wait and supplies the
-reading. Without the status line installed, agy always follows the idle
-schedule. Other providers keep their own schedules.
+## Antigravity
+
+The daemon checks local files on each tick. `ai-usages status` and the daemon
+share successful `agy -p /usage` readings through `agy-live.json`. A successful
+poll takes precedence over status lines saved up to and including its completion.
+The daemon picks up a newer shared poll on its next tick without having to run
+agy again. With `--poll-interval 0` or no agy executable, the daemon only uses
+`agy-statusline.json`, at any age, even on **Refresh**.
+
+An unchanged session redraw keeps the time the quota was first seen. The age
+in the expanded notification can therefore increase even with agy open.
+Without a fresh change, the default waits between live polls are **3, 6, 12,
+24, then 30 minutes**, including after failures. A fresh accepted change resets
+the wait and supplies the reading for up to one base interval. Even if changes
+keep arriving, the daemon checks live usage on the first tick after 30 minutes
+since the last attempt or newer shared success. A longer configured base
+interval replaces the 30-minute cap. This uses the existing loop, not a new
+timer. The cap limits the wait between attempts, not the age of a successful
+reading if polls fail or the device sleeps.
+
+If a later status line reports more than one percentage point less than the
+last live reading for the same unexpired window (resets within 60 seconds),
+the daemon waits for live confirmation. It ignores the whole conflicting
+reading, since both windows have one capture time. A successful poll can
+always confirm a drop. A real drop, a change in the other window, or an update
+that arrived during a poll may therefore wait for the next poll or **Refresh**.
+Without a reliable reset time the collector relies on observation order.
+Incomplete readings, alternating sessions and cached higher values can still
+disagree with live usage.
+
+## Claude Code
 
 Claude usage can drop before its reset. The last live read is kept in
 `claude-live.json`, apart from the status line readings in `claude.json`, and
@@ -31,6 +56,8 @@ prints a whole number less than one point below a saved reading with decimals,
 the two count as equal, which can hide a real drop of that size. If `/usage`
 gives only the hour of a reset, a late answer about a finished window can show
 until that hour has passed.
+
+## Refresh and missing tools
 
 **Refresh** bypasses the wait when live reads are enabled. The next wait starts
 from that attempt. Neither a manual nor a scheduled probe counts as session
