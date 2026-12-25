@@ -38,13 +38,14 @@ from ai_usages.__main__ import lock_held  # noqa: E402
 from ai_usages.state import read_json  # noqa: E402
 
 LAUNCHD_LABEL = 'io.github.seanleecoder.ai-usages'
+LAUNCHD_PLIST = f'~/Library/LaunchAgents/{LAUNCHD_LABEL}.plist'
 STALE_DAEMON = 240  # seconds: default interval (30s) + worst-case CLI poll timeouts (~210s)
 POLL_ALLOWANCE = STALE_DAEMON - 30
 
 
 def launchagent_state():
     """The absolute AI_USAGES_STATE the installed LaunchAgent runs with, or None."""
-    path = os.path.expanduser(f'~/Library/LaunchAgents/{LAUNCHD_LABEL}.plist')
+    path = os.path.expanduser(LAUNCHD_PLIST)
     try:
         with open(path, 'rb') as handle:
             state = plistlib.load(handle)['EnvironmentVariables']['AI_USAGES_STATE']
@@ -125,6 +126,8 @@ def format_plugin(state, now=None):
         lines.append('---')
         lines.append('Daemon is not running')
         lines.append(f'Restart: launchctl kickstart -k gui/$(id -u)/{LAUNCHD_LABEL} | font=Menlo')
+        # kickstart finds only a loaded job, and `launchctl bootout`, the documented stop, unloads it.
+        lines.append(f'After bootout: launchctl bootstrap gui/$(id -u) {LAUNCHD_PLIST} | font=Menlo')
         if shown is not None:
             _, content = shown
             lines.append('---')
