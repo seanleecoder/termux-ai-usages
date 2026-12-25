@@ -25,6 +25,8 @@ from .claude_tee import SAME_WINDOW, WINDOWS, known as finite, merge_window, rea
 from .notify import usage_text
 from .state import child_env, read_json, write_json
 
+POLL_INTERVAL = 10 * 60  # seconds between live reads of each tool
+
 
 def known(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -242,7 +244,7 @@ class Claude:
     only resolves from the directory the parent session started in.
     """
 
-    def __init__(self, state, live_every=180, command=None, timeout=60):
+    def __init__(self, state, live_every=POLL_INTERVAL, command=None, timeout=60):
         self.state, self.live_every, self.timeout = state, live_every, timeout
         self.command = list(command) if command else None
         self.live_checked_at = None
@@ -543,7 +545,7 @@ class Codex:
 
     RECENT_DAYS = 8
 
-    def __init__(self, home=None, live_every=180, live=None, state=None):
+    def __init__(self, home=None, live_every=POLL_INTERVAL, live=None, state=None):
         self.home = os.path.join(os.getcwd(), home or os.environ.get('CODEX_HOME')
                                  or os.path.expanduser('~/.codex'))
         self.live_every = live_every
@@ -656,8 +658,6 @@ class Codex:
 
 # Antigravity ---------------------------------------------------------------
 
-AGY_IDLE_CAP = 30 * 60
-
 
 def agy_unknown(note='no data yet'):
     return {'id': 'agy', 'name': 'AGY', 'captured_at': None, 'windows': [], 'note': note}
@@ -738,17 +738,19 @@ def agy_conflict(hook, live, now):
 
 
 class Antigravity:
-    """Combine the last successful Gemini poll and later, non-conflicting session changes."""
+    """Combine the last successful Gemini poll and later, non-conflicting session changes.
 
-    def __init__(self, every=180, command=None, timeout=60, state=None, clock=None):
+    `agy -p /usage` runs at most every `every` seconds (always on a forced refresh); 0 turns
+    it off. Session changes never postpone it: headless agy runs draw no status line.
+    """
+
+    def __init__(self, every=POLL_INTERVAL, command=None, timeout=60, state=None, clock=None):
         self.every, self.timeout, self.state = every, timeout, state
         self.command = list(command) if command else None
         self.clock = clock
         self.live_path = os.path.join(state, 'agy-live.json') if state else None
         self.live = self.hook = None
         self.checked_at = None
-        self.started_at = None
-        self.idle_delay = 0
         self.error = None
 
     def command_line(self):
@@ -812,7 +814,6 @@ class Antigravity:
             if self.checked_at is None or live['captured_at'] > self.checked_at:
                 # A poll by another process moves the wait just like Refresh.
                 self.checked_at, self.error = live['captured_at'], None
-                self.idle_delay = max(self.every, self.idle_delay)
             if self.hook and (self.hook['captured_at'] <= live['captured_at'] or agy_conflict(self.hook, live, now)):
                 self.hook = None
 
@@ -825,29 +826,18 @@ class Antigravity:
         self.hook = hook
         if self.checked_at is None or hook['captured_at'] > self.checked_at:
             self.error = None
-        if now - hook['captured_at'] <= self.every:
-            self.idle_delay = 0
 
     def discard_future(self, now):
         """A wall-clock rollback must not freeze the schedule or the selected reading."""
-        if self.started_at is None or self.started_at > now:
-            self.started_at = now
         if self.checked_at is not None and self.checked_at > now:
             self.checked_at = self.error = None
-            self.idle_delay = 0
         if self.live and self.live['captured_at'] > now:
             self.live = None
         if self.hook and self.hook['captured_at'] > now:
             self.hook = None
 
     def due(self, now):
-        """Even continuously changing sessions get one validation per idle cap."""
-        anchor = self.checked_at if self.checked_at is not None else self.started_at
-        if now - anchor >= max(self.every, AGY_IDLE_CAP):
-            return True
-        if self.hook and now - self.hook['captured_at'] <= self.every:
-            return False
-        return self.checked_at is None or now - self.checked_at >= max(self.every, self.idle_delay)
+        return self.checked_at is None or now - self.checked_at >= self.every
 
     def collect(self, now, force=False):
         """`now` is the tick start; the daemon clock also accounts for time spent in CLIs."""
@@ -863,9 +853,6 @@ class Antigravity:
         self.discard_future(at)
         self.update(at, self.saved_live(at))
         if force or self.due(at):
-            # Startup and manual Refresh move the next wait without escalating it.
-            delay = self.idle_delay if force else min(2 * self.idle_delay, AGY_IDLE_CAP)
-            self.idle_delay = max(self.every, delay)
             providers, error = self.run(command)
             self.checked_at = clock()
             if self.checked_at < at:

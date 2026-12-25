@@ -67,6 +67,20 @@ class MacosPluginTest(unittest.TestCase):
         self.assertTrue(any(line.startswith('Open log | bash=/usr/bin/open ') for line in lines))
         self.assertFalse(any('refresh=true' in line for line in lines))
 
+    def test_agy_shows_its_age_only_above_15_minutes(self):
+        self.hold_lock()
+        for minutes, age in ((9, ''), (16, ' (16m old)')):
+            with self.subTest(minutes=minutes):
+                self.write_snapshot({
+                    'generated_at': NOW - 20,
+                    'providers': [
+                        {'id': 'agy', 'name': 'AGY', 'captured_at': NOW - minutes * 60, 'note': None,
+                         'windows': [{'label': '5h', 'used': 12, 'resets_at': None}]},
+                    ],
+                })
+                lines = self.plugin.format_plugin(self.state, now=NOW).splitlines()
+                self.assertIn(f'AGY: 5h 12%{age} | font=Menlo trim=false', lines)
+
     def test_marks_wedged_daemon_when_snapshot_is_stale(self):
         self.hold_lock()
         self.write_snapshot({

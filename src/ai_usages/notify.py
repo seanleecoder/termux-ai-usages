@@ -43,15 +43,19 @@ def usage_text(used):
 
 def window_text(window, now):
     if has_reset(window, now):
-        text = f"{window['label']} reset"
-    else:
-        text = f"{window['label']} {usage_text(window['used'])}"
-        if window['resets_at'] is not None:
-            text += f' ↻{countdown(window["resets_at"], now)}'
-    captured = window.get('captured_at')
-    if captured is not None and now - captured > STALE:
-        text += f' ({ago(now - captured)} old)'
+        return f"{window['label']} reset"
+    text = f"{window['label']} {usage_text(window['used'])}"
+    if window['resets_at'] is not None:
+        text += f' ↻{countdown(window["resets_at"], now)}'
     return text
+
+
+def age_text(window, provider, now):
+    """' (20m old)' for a stale value, else ''. Windows without their own time use the reading's."""
+    captured = window.get('captured_at', provider['captured_at'])
+    if window['used'] is None or captured is None or now - captured <= STALE:
+        return ''
+    return f' ({ago(now - captured)} old)'
 
 
 def headline(provider, now):
@@ -70,12 +74,11 @@ def headline(provider, now):
 def line(provider, now):
     if not provider['windows']:
         return f"{provider['name']}: {provider['note'] or 'no data'}"
-    text = f"{provider['name']}: " + ' · '.join(window_text(w, now) for w in provider['windows'])
-    captured = provider['captured_at']
-    show_age = captured is not None and (now - captured > STALE or
-                                         (provider.get('id') == 'agy' and now - captured >= 60))
-    if show_age and not any('captured_at' in w for w in provider['windows']):
-        text += f' ({ago(now - captured)} old)'
+    texts = [window_text(w, now) for w in provider['windows']]
+    ages = [age_text(w, provider, now) for w in provider['windows']]
+    if len(set(ages)) == 1:  # one age for all windows is shown once, at the end
+        ages[:-1] = [''] * (len(ages) - 1)
+    text = f"{provider['name']}: " + ' · '.join(text + age for text, age in zip(texts, ages))
     if provider['note']:
         text += f" [{provider['note']}]"
     return text
