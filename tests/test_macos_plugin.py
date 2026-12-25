@@ -102,6 +102,12 @@ class MacosPluginTest(unittest.TestCase):
         lines = output.splitlines()
         self.assertEqual(lines[0], 'ai-usages (stopped)')
         self.assertIn('Daemon is not running', lines)
+        # One command for a job that is still loaded, one for after the documented `launchctl bootout`.
+        self.assertEqual([line for line in lines if 'launchctl' in line], [
+            'Restart: launchctl kickstart -k gui/$(id -u)/io.github.seanleecoder.ai-usages | font=Menlo',
+            'After bootout: launchctl bootstrap gui/$(id -u) '
+            '~/Library/LaunchAgents/io.github.seanleecoder.ai-usages.plist | font=Menlo',
+        ])
         self.assertIn('Last snapshot:', lines)
         self.assertIn('CX: 5h 15% | font=Menlo trim=false', lines)
 
