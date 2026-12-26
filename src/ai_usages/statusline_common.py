@@ -108,8 +108,7 @@ def line(data, windows, now):
 def run(render, save):
     """Print the line for the session JSON on stdin, after saving its usage.
 
-    Saving never breaks the line, and bad input prints a short marker. `save(data)` may
-    return the windows to show, which `render(data, now, windows)` gets, or None.
+    Saving never breaks the line, and bad input prints a short marker.
     """
     try:
         data = json.load(sys.stdin)
@@ -119,10 +118,10 @@ def run(render, save):
         print('status: bad input')
         return
     try:
-        windows = save(data)
+        save(data)
     except Exception:
-        windows = None
-    print(render(data, time.time(), windows))
+        pass
+    print(render(data, time.time()))
 
 
 # Readings and merge rules ---------------------------------------------------

@@ -9,8 +9,8 @@ JSON object on stdin whose `quota` maps bucket ids (e.g. "gemini-weekly") to
 Only Gemini buckets are shown and saved.
 
 Each redraw saves the remaining fraction and reset times (and nothing else) to
-<state>/agy-statusline.json. Each window is merged with the saved one, as for
-Claude, and the line shows the merged reading of every window that agy reported.
+<state>/agy-statusline.json for the notifier, each window merged with the saved
+one. The line shows what this session reports. Both work as for Claude.
 
 The format and the merge rules are in statusline_common.py. Whatever goes wrong,
 the script prints a short marker and exits 0.
@@ -118,18 +118,17 @@ def merge(old, bucket_id, bucket, now, length):
 
 
 def save(data, now=None):
-    """Merge the reported windows into the saved ones; returns the merged readings to show, or None."""
+    """Merge the reported windows into the saved ones, which the notifier reads."""
     if os.environ.get('AI_USAGES_AGY_PROBE') == '1':
-        return None  # A /usage subprocess must not impersonate an interactive session.
+        return  # A /usage subprocess must not impersonate an interactive session.
     reported = gemini(data.get('quota'))
     if not reported:
-        return None
-    merged = {}
+        return
 
     def change(record):
         at = time.time() if now is None else now
         old = readings(record, at)
-        merged.update(old)
+        merged = dict(old)
         for label, (bucket_id, bucket) in reported.items():
             merged[label] = merge(old.get(label), bucket_id, bucket, at, common.LENGTHS[label])
         if merged == old:
@@ -138,14 +137,13 @@ def save(data, now=None):
                 'quota': {kept['id']: dict(kept['fields'], **common.stored_times(kept)) for kept in merged.values()}}
 
     common.update('agy', 'agy-statusline.json', change)
-    return {label: merged[label] for label in reported} if merged else None
 
 
-def render(data, now, windows=None):
-    """The line for the merged windows, or for what this session reports when they are not known."""
-    if windows is None:
-        windows = {label: merge(None, bucket_id, bucket, now, common.LENGTHS[label])
-                   for label, (bucket_id, bucket) in gemini(data.get('quota')).items()}
+def render(data, now):
+    """The line for what this session reports. Another session's higher number may be from before a drop."""
+    windows = {label: {'used': used(bucket),
+                       'resets_at': absolute_reset(bucket.get('reset_time')) or relative_reset(bucket, now)}
+               for label, (_, bucket) in gemini(data.get('quota')).items()}
     return common.line(data, windows, now)
 
 

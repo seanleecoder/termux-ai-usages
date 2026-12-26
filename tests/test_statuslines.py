@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
@@ -64,6 +65,13 @@ class AgyStatuslineTest(unittest.TestCase):
                 self.assertFalse(os.path.exists(os.path.join(workspace, 'state')))
                 self.assertEqual(os.path.exists(default), override == '')
 
+    def test_a_real_drop_shows_at_once(self):
+        week = {'reset_time': '2099-01-01T00:00:00Z'}
+        self.run_script(agy_payload(**{'gemini-weekly': dict(week, remaining_fraction=0.1)}))
+        line = self.run_script(agy_payload(**{'gemini-weekly': dict(week, remaining_fraction=0.8)})).stdout
+        self.assertIn('7d 20% ', line)
+        self.assertEqual(round(self.saved(time.time(), '7d')[0]), 90)  # until a poll confirms the drop
+
     def test_same_format_as_claude(self):
         agy = agy_payload(**{'gemini-weekly': {'remaining_fraction': 0.39, 'reset_in_seconds': 3 * 86400 + 5},
                              'gemini-5h': {'remaining_fraction': 0.66, 'reset_in_seconds': 600},
@@ -99,9 +107,11 @@ class AgyStatuslineTest(unittest.TestCase):
             'resets_at': RESET}}})
 
     def draw(self, now, used, reset=None, left=None, bucket='gemini-5h', **more):
-        """Save one session's reading; returns the windows it shows."""
-        quota = {bucket: {'remaining_fraction': 1 - used / 100, 'reset_time': reset, 'reset_in_seconds': left}}
-        return agy_statusline.save(agy_payload(**quota, **more), now)
+        """Save one session's reading; returns its line."""
+        payload = agy_payload(**{bucket: {'remaining_fraction': 1 - used / 100, 'reset_time': reset,
+                                          'reset_in_seconds': left}}, **more)
+        agy_statusline.save(payload, now)
+        return agy_statusline.render(payload, now)
 
     def saved(self, now, label='5h'):
         """The saved (used, reset, capture) of a window."""
@@ -125,15 +135,13 @@ class AgyStatuslineTest(unittest.TestCase):
                 with suppress(FileNotFoundError):
                     os.unlink(os.path.join(self.tmp.name, 'agy-statusline.json'))
                 for at, used, left in (first, second):
-                    shown = self.draw(at, used, left=left)
+                    self.draw(at, used, left=left)
                 self.assertEqual(self.saved(second[0]), expected)
-                self.assertEqual(round(shown['5h']['used'], 6), expected[0])
 
     def test_a_short_countdown_replaces_a_passed_absolute_deadline(self):
         self.draw(RESET - 900, 90, '2026-12-13T07:03:50Z')
-        shown = self.draw(RESET + 10, 55, left=1800)
+        self.assertIn('5h \033[33m55%\033[0m ↻30m', self.draw(RESET + 10, 55, left=1800))
         self.assertEqual(self.saved(RESET + 10), (55, RESET + 1810, RESET + 10))
-        self.assertIn('5h \033[33m55%\033[0m ↻30m', agy_statusline.render(agy_payload(), RESET + 10, shown))
 
     def test_the_first_countdown_of_unchanged_usage_adds_the_deadline_and_keeps_the_age(self):
         path = os.path.join(self.tmp.name, 'agy-statusline.json')
@@ -146,8 +154,7 @@ class AgyStatuslineTest(unittest.TestCase):
                 for bad in (0, -10, float('nan')):
                     self.draw(at, 60, left=bad)
                     self.assertEqual(read(path), without)
-                shown = self.draw(at, 60, left=1800)
-                self.assertIn('5h \033[33m60%\033[0m ↻30m', agy_statusline.render(agy_payload(), at, shown))
+                self.assertIn('5h \033[33m60%\033[0m ↻30m', self.draw(at, 60, left=1800))
                 self.assertEqual(self.saved(at), (60, at + 1800, 100))
                 bucket = read_json(path)['quota']['gemini-5h']
                 self.assertEqual(bucket.get('reset_captured_at'), None if at == 100 else at)
@@ -167,12 +174,10 @@ class AgyStatuslineTest(unittest.TestCase):
         self.draw(600, 20, left=4500)
         self.assertEqual(self.saved(600), (50, 5100, 400))
 
-    def test_windows_are_saved_apart_and_only_reported_ones_are_shown(self):
+    def test_windows_are_saved_apart_and_the_line_shows_the_reported_ones(self):
         weekly = {'gemini-weekly': {'remaining_fraction': 0.4, 'reset_time': '2026-12-13T07:03:50Z'}}
         self.draw(RESET - 9000, 30, left=6000, **weekly)
-        shown = self.draw(RESET - 8000, 20, left=6000)
-        self.assertEqual({label: round(window['used']) for label, window in shown.items()}, {'5h': 30})
-        self.assertIn('5h 30% · 7d ?', agy_statusline.render(agy_payload(), RESET - 8000, shown))
+        self.assertIn('5h 20% · 7d ?', self.draw(RESET - 8000, 20, left=6000))
         weekly['gemini-weekly']['remaining_fraction'] = 0.3
         self.draw(RESET - 7000, 10, left=6000, **weekly)
         self.assertEqual(self.saved(RESET, '5h'), (30, RESET - 3000, RESET - 9000))

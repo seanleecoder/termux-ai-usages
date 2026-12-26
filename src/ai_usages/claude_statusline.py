@@ -79,7 +79,7 @@ def save(data, now=None):
     common.update('claude', 'claude.json', change)
 
 
-def render(data, now, windows=None):
+def render(data, now):
     """The line for what this session reports."""
     return common.line(data, {WINDOWS[name]: {'used': limit.get('used_percentage'), 'resets_at': limit.get('resets_at')}
                               for name, limit in limits_of(data).items()}, now)
