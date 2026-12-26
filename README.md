@@ -12,10 +12,10 @@ AGY: 5h 2% ↻3h11m · 7d 0% ↻6d
 
 Every number is the percent **used**. `?` means unknown (never shown as 0%),
 `reset` means the window has rolled over since the last reading, and
-`(2d old)` shows how long ago usage was measured. Antigravity shows the age
-from one minute onward. Other tools show it after 15 minutes, with Claude
-showing it beside the affected window. In the title, `–` is a window
-that has reset and `⚠` marks a window at 80% or more (also in the lines).
+`(2d old)` shows how long ago usage was measured, once that is more than 15
+minutes. It is shown once at the end when it applies to every window, otherwise
+beside the affected window. In the title, `–` is a window that has reset and
+`⚠` marks a window at 80% or more (also in the lines).
 
 This is an unofficial tool, not affiliated with or endorsed by Anthropic,
 OpenAI or Google. Claude Code, Codex, Antigravity and Gemini are
@@ -58,7 +58,7 @@ To keep it running in the background, also after a reboot, set it up as a
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--interval SECONDS` | 30 | how often local files are checked and the notification updated |
-| `--poll-interval SECONDS` | 180 | base interval between live reads. Idle agy polls back off. Set 0 to disable live reads, including Refresh |
+| `--poll-interval SECONDS` | 600 | time between live reads of each tool. Set 0 to disable live reads, including Refresh |
 
 Before upgrading or moving a checkout with a running notifier, stop it with
 Ctrl-C or, for a supervised notifier, `sv down ai-usages`.
@@ -111,8 +111,7 @@ override the status lines still show, but save no usage.
 
 - `ai-usages status` requests fresh readings and prints each tool's note.
   The notifier picks up a successful agy poll on its next tick when live
-  reads are enabled and both use the same state directory. Unchanged agy
-  redraws now follow the [idle polling schedule](docs/sources.md#antigravity).
+  reads are enabled and both use the same state directory.
 - A supervised notifier logs its errors to `$PREFIX/var/log/sv/ai-usages/current`,
   the macOS LaunchAgent to `~/.local/state/ai-usages/run.log`.
 - No notification: check that `termux-notification --content test` shows one.

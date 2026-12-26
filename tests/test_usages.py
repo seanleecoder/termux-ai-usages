@@ -302,7 +302,7 @@ class ClaudeLiveTest(TempState):
             self.assertEqual([w['captured_at'] for w in provider['windows']], expected)
 
     def test_newer_statusline_wins_and_cache(self):
-        live = collectors.Claude(self.state, command=self.fake_claude(USAGE_TEXT))
+        live = collectors.Claude(self.state, live_every=180, command=self.fake_claude(USAGE_TEXT))
         live.collect(NOW)
         claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 20}}}), NOW + 30)
         provider = live.collect(NOW + 60)  # cached live read is older than the status line
@@ -459,8 +459,8 @@ class ClaudeLiveTest(TempState):
                     self.assertEqual(live.collect(noon)['windows'][0]['used'], 8)
                     self.assertEqual(live.collect(noon + 4000)['windows'][0]['used'], 1)
                     for step, used in enumerate((20, 100), 1):
-                        redraw(used, evening, noon + 4000 + 200 * step)
-                        self.assertEqual(live.collect(noon + 4001 + 200 * step)['windows'][0]['used'], used)
+                        redraw(used, evening, noon + 4000 + live.live_every * step)
+                        self.assertEqual(live.collect(noon + 4001 + live.live_every * step)['windows'][0]['used'], used)
 
     def test_partial_polls_keep_the_other_window_and_the_old_high(self):
         reset = NOW + 86400
@@ -511,7 +511,7 @@ class ClaudeLiveTest(TempState):
         live = self.polls([('7d', 8, reset)], None)
         with mock.patch.object(collectors, 'write_json', side_effect=PermissionError):
             live.collect(NOW)
-        self.assertEqual(self.weekly(live.collect(NOW + 200)), (8, reset, NOW))
+        self.assertEqual(self.weekly(live.collect(NOW + live.live_every)), (8, reset, NOW))
 
     def test_records_with_guard_fields_are_read_and_cleaned(self):
         self.save_raw({'used_percentage': 8, 'resets_at': NOW + 86400, 'captured_at': NOW, 'dropped_from': 100,
@@ -801,57 +801,50 @@ class AntigravityStatuslineTest(TempState):
         run = self.enterContext(mock.patch.object(agy, 'run', return_value=(collectors.agy_windows(AGY_OUTPUT), None)))
         return agy, run
 
-    def test_idle_schedule_caps_and_force_preserves_backoff(self):
+    def test_polls_at_a_fixed_interval_and_force_moves_the_next_one(self):
         agy, run = self.agy()
         calls = []
-        for offset in range(0, 6301, 30):
+        for offset in range(0, 1801, 30):
             count = run.call_count
-            agy.collect(NOW + offset, force=offset == 0)
+            agy.collect(NOW + offset, force=offset in (0, 600))
             if run.call_count > count:
                 calls.append(offset)
-        self.assertEqual(calls, [0, 180, 540, 1260, 2700, 4500, 6300])
-        agy.collect(NOW + 6310, force=True)
-        agy.collect(NOW + 8109)
-        self.assertEqual(run.call_count, 8)
-        agy.collect(NOW + 8110)
-        self.assertEqual(run.call_count, 9)
+        self.assertEqual(calls, [0, 180, 360, 540, 600, 780, 960, 1140, 1320, 1500, 1680])
 
-    def test_backoff_respects_long_intervals(self):
-        slow, probes = self.agy()
-        slow.every = 3600
-        for offset in (0, 1800, 3600, 5400, 7200):
-            slow.collect(NOW + offset)
-        self.assertEqual(probes.call_count, 3)
+    def test_every_tool_is_polled_every_ten_minutes_by_default(self):
+        collector = collectors.Collector(self.state)
+        self.assertEqual([collector.claude.live_every, collector.codex.live_every, collector.agy.every], [600] * 3)
+        with mock.patch.object(cli, 'cmd_run', return_value=0) as run:
+            cli.main(['run'])
+        self.assertEqual(run.call_args.args[0].poll_interval, 600)
 
-    def test_active_statusline_cancels_idle_delay_then_polling_resumes(self):
+    def test_active_statusline_does_not_postpone_the_poll(self):
         agy, run = self.agy()
-        for offset in (0, 180, 540):
-            agy.collect(NOW + offset)
-        for offset in (570, 690, 810):
+        agy.collect(NOW)
+        for offset in (60, 120, 170):
             self.write_statusline(NOW + offset)
             reading, = agy.collect(NOW + offset)
             self.assertEqual(reading['captured_at'], NOW + offset)
-        agy.collect(NOW + 990)
-        self.assertEqual(run.call_count, 3)
-        agy.collect(NOW + 991)
-        agy.collect(NOW + 1171)
-        self.assertEqual(run.call_count, 5)
+        run.assert_called_once()
+        self.assertEqual(agy.collect(NOW + 180)[0]['captured_at'], NOW + 180)
+        self.assertEqual(run.call_count, 2)
 
-    def test_failures_back_off_and_keep_age_or_unknown(self):
+    def test_failures_keep_the_interval_and_age_or_unknown(self):
         agy, run = self.agy()
         run.return_value = None, 'agy failed: TimeoutExpired'
         for offset in (0, 180, 360):
             provider, = agy.collect(NOW + offset)
             self.assertIn('AGY ?', notify.headline(provider, NOW + offset))
             self.assertIn('TimeoutExpired', provider['note'])
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
         run.return_value = collectors.agy_windows(AGY_OUTPUT), None
         agy.collect(NOW + 400, force=True)
         run.return_value = None, 'agy failed: TimeoutExpired'
         provider, = agy.collect(NOW + 760)
-        self.assertEqual(run.call_count, 4)
+        self.assertEqual(run.call_count, 5)
         self.assertEqual(provider['captured_at'], NOW + 400)
-        self.assertIn('(6m old)', notify.line(provider, NOW + 760))
+        self.assertNotIn('old)', notify.line(provider, NOW + 760))
+        self.assertIn('(16m old)', notify.line(provider, NOW + 400 + 16 * 60))
         self.assertIn('TimeoutExpired', provider['note'])
 
     def test_usage_probe_cannot_publish_its_own_statusline(self):
@@ -872,11 +865,12 @@ class AntigravityStatuslineTest(TempState):
                        stdout=subprocess.DEVNULL)
         self.assertNotEqual(read(path), before)
 
-    def test_fresh_statusline_skips_agy(self):
-        self.write_statusline(NOW - 30)
+    def test_newer_statusline_is_shown_until_the_next_poll(self):
         agy, run = self.agy()
+        agy.collect(NOW - 60)
+        self.write_statusline(NOW - 30)
         (provider,) = agy.collect(NOW)
-        run.assert_not_called()
+        run.assert_called_once()
         self.assertEqual(provider['captured_at'], NOW - 30)
         self.assertEqual([(w['label'], round(w['used']), w['resets_at']) for w in provider['windows']],
                          [('5h', 10, NOW - 30 + 600), ('7d', 25, None)])
@@ -898,12 +892,13 @@ class AntigravityStatuslineTest(TempState):
         agy.collect(NOW)
         run.assert_called_once()
 
-    def test_statusline_written_during_the_poll_is_used(self):
-        self.write_statusline(NOW + 5)  # saved while Claude and Codex were being read
+    def test_statusline_written_during_the_tick_is_used(self):
         agy, run = self.agy()
-        agy.clock = lambda: NOW + 6
-        self.assertEqual(agy.collect(NOW)[0]['captured_at'], NOW + 5)
-        run.assert_not_called()
+        agy.collect(NOW)
+        self.write_statusline(NOW + 35)  # saved while Claude and Codex were being read
+        agy.clock = lambda: NOW + 36
+        self.assertEqual(agy.collect(NOW + 30)[0]['captured_at'], NOW + 35)
+        run.assert_called_once()
 
     def test_poll_interval_zero_never_runs_agy(self):
         agy, run = self.agy()
@@ -924,7 +919,7 @@ class AntigravitySyncTest(TempState):
         self.agy, self.run = self.client()
 
     def client(self):
-        agy = collectors.Antigravity(command=['fake-agy'], state=self.state)
+        agy = collectors.Antigravity(every=180, command=['fake-agy'], state=self.state)
         run = self.enterContext(mock.patch.object(agy, 'run', return_value=self.live(30)))
         return agy, run
 
@@ -963,10 +958,10 @@ class AntigravitySyncTest(TempState):
         self.check(90, 30, 40)
         self.assertEqual(self.run.call_count, 1)
 
-    def test_steady_redraws_expire_into_idle_schedule(self):
+    def test_steady_redraws_do_not_postpone_polls(self):
         self.draw(-1, 10)
         attempts = []
-        for offset in range(0, 4501, 30):
+        for offset in range(0, 901, 30):
             calls = self.run.call_count
             self.draw(offset, 10, self.RESET if offset % 60 else None)
             p, = self.agy.collect(NOW + offset, force=not offset)
@@ -974,19 +969,19 @@ class AntigravitySyncTest(TempState):
                 attempts.append(offset)
             self.assertEqual(p['windows'][0]['used'], 30)
             self.assertEqual(p['captured_at'], NOW + attempts[-1])
-        self.assertEqual(attempts, [0, 180, 540, 1260, 2700, 4500])
+        self.assertEqual(attempts, [0, 180, 360, 540, 720, 900])
 
-    def test_conflicting_sessions_do_not_count_as_activity(self):
+    def test_conflicting_sessions_wait_for_a_poll(self):
         self.draw(-5, 30)
         self.run.return_value = self.live(32)
         self.check(0, 32, 0, force=True)
         for offset in range(30, 540, 30):
             self.draw(offset, 30 if offset % 60 else 10, weekly=40)
-            p = self.check(offset, 32, 0 if offset < 180 else 180)
+            p = self.check(offset, 32, offset // 180 * 180)
             self.assertEqual(p['windows'][1]['used'], 0)
         self.run.return_value = self.live(8)
         self.check(540, 8, 540)
-        self.assertEqual(self.run.call_count, 3)
+        self.assertEqual(self.run.call_count, 4)
         self.draw(550, 7)  # rounding allowance
         self.check(560, 7, 550)
         self.draw(570, 15)
@@ -994,17 +989,17 @@ class AntigravitySyncTest(TempState):
         self.draw(590, 1, '2026-12-06T17:03:50Z')
         self.check(600, 1, 590)
 
-    def test_changing_sessions_cannot_starve_validation_even_after_failure(self):
+    def test_changing_sessions_do_not_postpone_polls_even_after_failure(self):
         self.run.return_value = None, 'timeout'
         attempts = []
-        for offset in range(0, 5401, 30):
+        for offset in range(0, 901, 30):
             before = self.run.call_count
             used = 30 if offset % 60 else 35
             self.draw(offset, used)
-            self.check(offset, used, offset, force=offset == 3600)
+            self.check(offset, used, offset, force=offset == 600)
             if before != self.run.call_count:
                 attempts.append(offset)
-        self.assertEqual(attempts, [1800, 3600, 5400])
+        self.assertEqual(attempts, [0, 180, 360, 540, 600, 780])
 
     def test_failure_rechecks_hook_but_redraw_does_not_clear_error(self):
         def failed(command):
@@ -1019,21 +1014,21 @@ class AntigravitySyncTest(TempState):
         self.draw(40, 20)
         self.assertIsNone(self.check(60, 20, 40)['note'])
 
-    def test_status_poll_is_shared_once_without_resetting_backoff(self):
-        for offset in (0, 180, 540):
+    def test_status_poll_is_shared_once_and_moves_the_next_poll(self):
+        for offset in (0, 180, 360):
             self.agy.collect(NOW + offset, force=not offset)
         status, poll = self.client()
         poll.return_value = self.live(20)
-        self.check(600, 20, 600, force=True, client=status)
+        self.check(400, 20, 400, force=True, client=status)
         self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
         self.assertEqual(set(read_json(self.path)), {'captured_at', '5h', '7d'})
         self.assertEqual(set(read_json(self.path)['5h']), {'used', 'resets_at'})
-        self.check(630, 20, 600)
-        self.check(1319, 20, 600)
+        self.check(430, 20, 400)
+        self.check(579, 20, 400)
         self.assertEqual(self.run.call_count, 3)
-        self.check(1320, 30, 1320)
+        self.check(580, 30, 580)
         restarted, run = self.client()
-        self.check(1350, 30, 1320, client=restarted)
+        self.check(610, 30, 580, client=restarted)
         run.assert_not_called()
 
     def test_newer_shared_success_wins_if_older_writer_is_delayed(self):
@@ -1262,6 +1257,34 @@ class RenderTest(unittest.TestCase):
             'CX: 5h reset · 7d 27% ↻3d (2d old)',
             'AGY: 5h 2%',
         ])
+
+    def test_every_tool_shows_an_age_only_above_15_minutes(self):
+        for ident, name in (('claude', 'CC'), ('codex', 'CX'), ('agy', 'AGY')):
+            for minutes, age in ((1, ''), (9, ''), (15, ''), (16, ' (16m old)')):
+                with self.subTest(tool=name, minutes=minutes):
+                    captured = NOW - minutes * 60
+                    windows = [{'label': '5h', 'used': 34, 'resets_at': None},
+                               {'label': '7d', 'used': 61, 'resets_at': None}]
+                    if ident == 'claude':
+                        windows = [dict(w, captured_at=captured) for w in windows]
+                    provider = self.provider(ident, name, windows, captured)
+                    self.assertEqual(notify.line(provider, NOW), f'{name}: 5h 34% · 7d 61%{age}')
+
+    def test_ages_that_differ_stay_beside_their_window(self):
+        def text(short, weekly, used=61):
+            windows = [{'label': '5h', 'used': 34, 'resets_at': None, 'captured_at': NOW - short * 60},
+                       {'label': '7d', 'used': used, 'resets_at': None,
+                        'captured_at': None if weekly is None else NOW - weekly * 60}]
+            return notify.line(self.provider('claude', 'CC', windows, NOW - short * 60, 'failed'), NOW)
+        self.assertEqual(text(20, 120), 'CC: 5h 34% (20m old) · 7d 61% (2h old) [failed]')
+        self.assertEqual(text(20, 9), 'CC: 5h 34% (20m old) · 7d 61% [failed]')
+        self.assertEqual(text(20, 20), 'CC: 5h 34% · 7d 61% (20m old) [failed]')
+        self.assertEqual(text(20, None, used=None), 'CC: 5h 34% (20m old) · 7d ? [failed]')
+
+    def test_a_window_without_a_value_does_not_take_the_age_of_the_reading(self):
+        windows = [{'label': '5h', 'used': 34, 'resets_at': None}, {'label': '7d', 'used': None, 'resets_at': None}]
+        provider = self.provider('codex', 'CX', windows, NOW - 20 * 60)
+        self.assertEqual(notify.line(provider, NOW), 'CX: 5h 34% (20m old) · 7d ?')
 
     def test_unknown_title(self):
         title, _ = notify.render([self.provider('claude', 'CC', [], None, 'no data')], NOW)

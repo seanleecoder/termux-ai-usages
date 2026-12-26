@@ -13,9 +13,15 @@
   shown.
 - Antigravity live readings are shared between `ai-usages status` and the
   notifier in `agy-live.json`. Refresh takes precedence over overlapping
-  session writes. Unchanged redraws keep their age and follow idle backoff.
-  Even continuously changing sessions get a live check every 30 minutes by
-  default. A lower reading for the same window may wait for live confirmation.
+  session writes. Unchanged redraws keep their age. A lower reading for the
+  same window may wait for live confirmation.
+- Claude, Codex and Antigravity are all polled every 10 minutes by default
+  (`--poll-interval 600`, before 180). Antigravity no longer backs off to 30
+  minutes: headless `agy -p` runs draw no status line, so their usage could stay
+  unseen that long.
+- Every tool shows the age of a reading only once it is more than 15 minutes old.
+  Antigravity showed it after one minute. An age that all windows share is shown
+  once, at the end of the line.
 - Claude usage that drops before its reset now shows on the next live poll
   instead of staying at the old high. Live readings are kept in the new
   `claude-live.json`, so a restart or failed polls do not bring the old high

@@ -22,7 +22,7 @@ import traceback
 from contextlib import contextmanager, suppress
 
 from . import __version__, notify
-from .collectors import Collector
+from .collectors import POLL_INTERVAL, Collector
 from .state import read_json, state_dir, write_json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -91,7 +91,6 @@ def clock():
 
 
 DEFAULT_INTERVAL = 30
-DEFAULT_POLL_INTERVAL = 180
 NO_NOTIFICATION = 'termux-notification not found: pkg install termux-api (and the Termux:API app)'
 MACOS_NO_NOTIFICATION = 'termux-notification not found: on macOS, set AI_USAGES_NOTIFY=menubar'
 
@@ -663,9 +662,9 @@ def main(argv=None):
     loop = sub.add_parser('run')
     loop.add_argument('--interval', type=seconds(1), default=DEFAULT_INTERVAL,
                       help='seconds between local checks (default %(default)s)')
-    loop.add_argument('--poll-interval', type=seconds(0), default=DEFAULT_POLL_INTERVAL,
-                      help='base seconds between live reads (default %(default)s, '
-                           '0 turns live reads off). Idle agy polls back off up to 30 minutes')
+    loop.add_argument('--poll-interval', type=seconds(0), default=POLL_INTERVAL,
+                      help='seconds between live reads of each tool (default %(default)s, '
+                           '0 turns live reads off)')
     loop.add_argument('--launchd', action='store_true',
                       help='supervised by launchd: exit 0 for a confirmed running daemon or a '
                            'notification configuration error, exit 1 on lock timeout for retry, '
