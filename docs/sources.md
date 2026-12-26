@@ -39,7 +39,8 @@ rules therefore apply to each window of both tools:
   the status line saved, also after a restart.
 - A later status line reading of the same window counts only when it is higher
   than the live one, and after a drop only above the old high. A new window
-  always counts.
+  always counts: also one that resets soon, once the live reading's reset has
+  passed.
 - The shown value can therefore be too high after a drop until the next poll
   or **Refresh**. While polls fail, growth below the old high is not shown: the
   last live value stays, with its age and the error note. With

@@ -357,6 +357,9 @@ def merge_usage(saved, live, now, live_every, length):
     if at < (saved['captured_at'] or 0):
         if saved_reset is not None and saved_reset <= saved['captured_at']:
             return live  # already over when it was drawn
+        if (saved_reset is not None and live_reset is not None and live_reset <= saved['captured_at']
+                and saved_reset - live_reset > RESET_PRECISION):
+            return saved  # the polled window was over by then, however close the two resets are
         if predates_drop(saved, live, length):
             return live
         if (saved_reset is None and live_reset is None and saved['used'] < live['used']

@@ -587,6 +587,17 @@ class ClaudeLiveTest(TempState):
             with self.subTest(name):
                 self.assertEqual(self.merged(saved, live, later), expected)
 
+    def test_a_later_reading_from_after_the_live_reset_is_a_new_window(self):
+        for name, saved, live, expected in (
+                ('after the reset', (10, 3000, 130), '90% used · resets 12:02pm (UTC)', (10, 3000)),
+                ('at the reset', (10, 3000, 100), '90% used · resets 12:02pm (UTC)', (10, 3000)),
+                ('before the reset', (10, 3000, 90), '90% used · resets 12:02pm (UTC)', (90, 100)),
+                ('minutes only', (10, 159, 130), '90% used · resets 12:02pm (UTC)', (90, 100)),
+                ('hour only', (10, 3000, 130), '90% used · resets 12pm (UTC)', (90, 3000)),
+                ('also over', (10, 120, 130), '90% used · resets 12:02pm (UTC)', (90, 100))):
+            with self.subTest(name):
+                self.assertEqual(self.merged(saved, live, 140), expected)
+
     def test_live_failure_keeps_statusline_with_note(self):
         claude_statusline.save({'rate_limits': {'five_hour': {'used_percentage': 20}}}, NOW)
         provider = collectors.Claude(self.state, command=self.fake_claude('error', code=1)).collect(NOW + 5)
@@ -1088,6 +1099,25 @@ class AntigravitySyncTest(TempState):
         run.assert_not_called()
         self.draw(start + 70, 61)
         self.check(start + 70, 61, start + 70, client=restarted)
+
+    def test_a_short_countdown_after_the_polled_reset_is_a_new_window(self):
+        end = int(collectors.iso_epoch(self.RESET) - NOW)
+        for name, high in (('poll', None), ('poll after a drop', 95)):
+            with self.subTest(name):
+                shutil.rmtree(self.state)
+                os.mkdir(self.state)
+                agy, run = self.client()
+                if high:
+                    self.draw(end - 90, high)
+                run.return_value = self.live(90)
+                self.check(end - 60, 90, end - 60, force=True, client=agy)
+                self.draw(end - 10, 10, None)  # the polled window is still active
+                self.check(end - 5, 90, end - 60, client=agy)
+                os.unlink(os.path.join(self.state, 'agy-statusline.json'))
+                self.draw(end + 10, 20, None)
+                provider = self.check(end + 15, 20, end + 10, client=agy)
+                self.assertEqual(provider['windows'][0]['resets_at'], NOW + end + 610)
+                run.assert_called_once()
 
     def test_windows_are_merged_and_aged_apart(self):
         self.check(0, 30, 0, force=True)
