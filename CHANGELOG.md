@@ -16,9 +16,13 @@
   `agy-live.json`, so a poll by one also moves the other's next poll, and a
   restart or failed polls keep the last reading. If the clock is set back, every
   tool is polled at once. An error note stays until a poll succeeds.
-- Antigravity: Refresh takes precedence over overlapping session writes.
-  Unchanged redraws keep their age. A lower reading for the same window may wait
-  for live confirmation.
+- Antigravity follows Claude's rules for each window: after a live reading, a
+  session's number counts only when it is higher, or belongs to a new window. An
+  idle session can no longer undo a drop, and a conflict in one window no longer
+  holds back the other. Each window shows its own age, and a window without a
+  value shows `?`. Only Gemini quota is saved.
+- Saved Claude and Antigravity readings from the future, after the clock was set
+  back, are ignored.
 - Claude, Codex and Antigravity are all polled every 10 minutes by default
   (`--poll-interval 600`, before 180). Antigravity no longer backs off to 30
   minutes: headless `agy -p` runs draw no status line, so their usage could stay
@@ -32,6 +36,9 @@
 - Each Claude window now shows the age of its own reading: a change in one
   window, or a redraw of the same percentage, no longer makes the other look
   new. With live polls off, a steady percentage therefore shows an age.
+- The Claude and Antigravity status lines share their format and saving code in
+  `statusline_common.py`, which must stay beside them. An unexpected error in
+  Claude's line now prints `status: error` instead of failing.
 - Corrected Claude reset times are kept, a late `/usage` answer about a finished
   window is ignored, and a percentage that `/usage` prints without its decimals
   no longer counts as a drop.

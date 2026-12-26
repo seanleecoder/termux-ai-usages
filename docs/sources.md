@@ -4,9 +4,9 @@
 
 | Tool | Where the numbers come from | Fresh when |
 | --- | --- | --- |
-| Claude Code | `claude -p /usage --no-session-persistence` every 10 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by `claude_tee.py` from the statusLine input | always |
+| Claude Code | `claude -p /usage --no-session-persistence` every 10 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by the bundled status line | always |
 | Codex | `account/rateLimits/read` via `codex app-server` every 10 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
-| Antigravity | Gemini quota from the agy status line or `agy -p /usage` every 10 minutes (no conversation is saved); the newer wins, apart from the conflicts below | always |
+| Antigravity | `agy -p /usage` every 10 minutes (Gemini quota; no conversation is saved), merged by window with the `quota` saved by the bundled status line | always |
 
 ## Live readings
 
@@ -28,47 +28,47 @@ These rules are the same for all three tools:
 - With `--poll-interval 0`, or without the tool's CLI, only what the tool's own
   sessions saved counts, at any age, even on **Refresh**.
 
-## Antigravity
+## Claude Code and Antigravity
 
-An unchanged session redraw keeps the time the quota was first seen. The age
-in the expanded notification can therefore increase between polls even with agy
-open. Headless runs (`agy -p`) draw no status line, so their usage shows on the
-next poll. Neither kind of session changes when that poll happens.
+The status lines of both tools save the usage that their sessions report. It
+carries no server time, so an idle session may redraw old numbers. The same
+rules therefore apply to each window of both tools:
 
-If a later status line reports more than one percentage point less than the
-last live reading for the same unexpired window (resets within 60 seconds),
-the daemon waits for live confirmation. It ignores the whole conflicting
-reading, since both windows have one capture time. A successful poll can
-always confirm a drop. A real drop, a change in the other window, or an update
-that arrived during a poll may therefore wait for the next poll or **Refresh**.
-Without a reliable reset time the collector relies on observation order.
-Incomplete readings, alternating sessions and cached higher values can still
-disagree with live usage.
+- A live reading wins over older ones even when it is lower, since usage can
+  drop before its reset. It is kept in the `-live.json` file, apart from what
+  the status line saved, also after a restart.
+- A later status line reading of the same window counts only when it is higher
+  than the live one, and after a drop only above the old high. A new window
+  always counts: also one that resets soon, once the live reading's reset has
+  passed.
+- The shown value can therefore be too high after a drop until the next poll
+  or **Refresh**. While polls fail, growth below the old high is not shown: the
+  last live value stays, with its age and the error note. With
+  `--poll-interval 0`, or without the CLI, a drop cannot be detected and the old
+  high stays.
+- Each window keeps the time its percentage was first seen in that window. A
+  redraw of the same percentage, or a change in the other window, does not make
+  it look new. With live reads off or failing a steady percentage shows an age.
+- If a poll prints a whole number less than one point below a saved reading
+  with decimals, the two count as equal, which can hide a real drop of that size.
+- A window without a value shows `?`. A saved reading from the future, after the
+  clock was set back, is ignored.
+
+If Claude's `/usage` gives only the hour of a reset, a late answer about a
+finished window can show until that hour has passed.
+
+agy may report only the seconds until a reset. An idle session can repeat an old
+countdown, so it starts a new window only when the usage changed and the saved
+reset has passed. With unchanged usage it only fills in a missing reset. A new
+window with exactly the old percentage is then recognised at the next poll or
+change. Headless runs (`agy -p`) draw no status line, so their usage shows on
+the next poll.
 
 ## Codex
 
 Codex can report several limits. The main one is shown, and another one only
 while no reading of the main one is known. If a poll reports only another limit,
 the last main reading stays, with its age.
-
-## Claude Code
-
-Claude usage can drop before its reset. The last live read is kept in
-`claude-live.json`, apart from the status line readings in `claude.json`, and
-wins over older ones even when it is lower, also after a restart. Status line
-readings carry no server time, so an idle session may still redraw numbers from
-before the drop. After a drop, a status line reading therefore counts only when
-it is above the old high or belongs to a new window. While live reads fail,
-growth below the old high is not shown: the last live value stays, with its age
-and the error note. With `--poll-interval 0`, or without the `claude` CLI, a
-drop cannot be detected and the old high stays.
-
-Each Claude window keeps the time its percentage was first seen in that window,
-so with live reads off or failing a steady percentage shows an age. If `/usage`
-prints a whole number less than one point below a saved reading with decimals,
-the two count as equal, which can hide a real drop of that size. If `/usage`
-gives only the hour of a reset, a late answer about a finished window can show
-until that hour has passed.
 
 ## Refresh and missing tools
 

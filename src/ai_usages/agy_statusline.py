@@ -2,71 +2,26 @@
 
     ai-usages · 5h 34% · 7d 61% ↻3d · ctx 42%
 
-Directory, Gemini plan usage as percent USED, then context used. A reset
-countdown shows only once its window reaches WARN; before any quota is known
-the usage reads `usage ?`, never 0%. Colours: yellow from WARN, red from ALERT.
-
 Wired as `statusLine` in ~/.gemini/antigravity-cli/settings.json by
 `ai-usages install-statuslines`, run as `python3 -I <this file>`. agy pipes a
 JSON object on stdin whose `quota` maps bucket ids (e.g. "gemini-weekly") to
 {remaining_fraction | remaining_amount, reset_time, reset_in_seconds, disabled}.
-Only Gemini buckets are shown. Every bucket's numeric fields, `disabled` flag
-and `reset_time` (and nothing else) are also saved to <state>/agy-statusline.json.
-A status line must never break the session: bad input prints a short marker and
-exits 0.
+Only Gemini buckets are shown and saved.
 
-Standalone on purpose: `python3 -I` leaves this directory off sys.path.
+Each redraw saves the remaining fraction and reset times (and nothing else) to
+<state>/agy-statusline.json. Each window is merged with the saved one, as for
+Claude, and the line shows the merged reading of every window that agy reported.
+
+The format and the merge rules are in statusline_common.py. Whatever goes wrong,
+the script prints a short marker and exits 0.
 """
 import datetime
-import fcntl
-import json
-import math
+import importlib.util
 import os
-import sys
-import tempfile
 import time
 
-WARN, ALERT = 50, 80
-RESET_TOLERANCE = 60
-LABELS = ('5h', '7d')
-CYAN, YELLOW, RED, RESET = '\033[36m', '\033[33m', '\033[31m', '\033[0m'
-
-
-def obj(value):
-    return value if isinstance(value, dict) else {}
-
-
-def known(value):
-    try:
-        return type(value) in (int, float) and math.isfinite(value)
-    except OverflowError:
-        return False
-
-
-def level(value):
-    if not known(value) or value < WARN:
-        return ''
-    return RED if value >= ALERT else YELLOW
-
-
-def pct(value):
-    if not known(value):
-        return '?'
-    colour = level(value)
-    text = f'{value:.0f}%'
-    return f'{colour}{text}{RESET}' if colour else text
-
-
-def until(left):
-    if not known(left):
-        return ''
-    left = int(left)
-    if left <= 0:
-        return ' ↻now'
-    if left >= 86400:
-        return f' ↻{left // 86400}d'
-    hours, mins = divmod(left // 60, 60)
-    return f' ↻{hours}h{mins:02d}m' if hours else f' ↻{mins}m'
+if __package__:
+    from . import statusline_common as common
 
 
 def window_of(bucket_id):
@@ -92,170 +47,119 @@ def absolute_reset(text):
     return None
 
 
-def buckets(data, now):
-    """One Gemini window per label. Only absolute resets identify a new window on redraw."""
-    quota = obj(data.get('quota'))
-    windows = {}
-    for bucket_id, bucket in quota.items():
-        bucket = obj(bucket)
-        if not isinstance(bucket_id, str) or 'gemini' not in bucket_id.lower() or bucket.get('disabled') is True:
+def gemini(quota):
+    """{label: (bucket id, bucket)} of the enabled Gemini buckets with a known remaining fraction."""
+    found = {}
+    for bucket_id, bucket in common.obj(quota).items():
+        label = window_of(bucket_id) if 'gemini' in bucket_id.lower() else None
+        bucket = common.obj(bucket)
+        if label and bucket.get('disabled') is not True and common.known(bucket.get('remaining_fraction')):
+            found[label] = bucket_id, bucket
+    return found
+
+
+def used(bucket):
+    """Percent used, without float noise: 32.00000000000001 must not count as more than a polled 32."""
+    return max(0.0, min(100.0, round((1 - bucket['remaining_fraction']) * 100, 6)))
+
+
+def relative_reset(bucket, now):
+    left = bucket.get('reset_in_seconds')
+    return now + left if common.known(left) and left > 0 and common.known(now + left) else None
+
+
+def kept_fields(bucket):
+    """What is saved of a bucket as agy reported it. Version 0.4.0 can read these fields."""
+    fields = {key: bucket[key] for key in ('remaining_fraction', 'reset_in_seconds') if common.known(bucket.get(key))}
+    if absolute_reset(bucket.get('reset_time')) is not None:
+        fields['reset_time'] = bucket['reset_time']
+    return fields
+
+
+def readings(record, now):
+    """{label: reading} of a saved record, without readings from the future.
+
+    Each also has the bucket's 'id' and the 'fields' it was read from. A bucket saved by
+    0.4.0 has no time of its own, and its reset is only in those fields.
+    """
+    record, found = common.obj(record), {}
+    for label, (bucket_id, bucket) in gemini(record.get('quota')).items():
+        at = bucket.get('captured_at', record.get('captured_at'))
+        if not common.known(at) or at < 0:
             continue
-        label = window_of(bucket_id)
-        fraction = bucket.get('remaining_fraction')
-        if label is None or not known(fraction):
-            continue
-        absolute = absolute_reset(bucket.get('reset_time'))
-        left = bucket.get('reset_in_seconds')
-        deadline = absolute
-        if deadline is None and known(left) and left > 0 and known(now + left):
-            deadline = now + left
-        windows[label] = {'used': max(0.0, min(100.0, (1 - fraction) * 100)),
-                          'resets_at': deadline, 'absolute': absolute}
-    return windows
+        reset = bucket.get('resets_at')
+        if 'captured_at' not in bucket:
+            reset = absolute_reset(bucket.get('reset_time')) or relative_reset(bucket, at)
+        reading = common.reading(used(bucket), reset, at, bucket.get('reset_captured_at'), now)
+        if reading:
+            found[label] = dict(reading, id=bucket_id, fields=kept_fields(bucket))
+    return found
 
 
-def redraw(old, new, now):
-    """Compare against the first observation, not the previous countdown tick."""
-    if old.keys() != new.keys():
-        return False
-    for label, previous in old.items():
-        current = new[label]
-        if previous['used'] != current['used']:
-            return False
-        before, after = previous['absolute'], current['absolute']
-        if after is not None:
-            if previous['resets_at'] is not None and previous['resets_at'] <= now < after:
-                return False
-            if before is not None and abs(before - after) > RESET_TOLERANCE:
-                return False
-    return True
+def merge(old, bucket_id, bucket, now, length):
+    """The reading to keep of the saved one (or None) and what agy just reported.
 
-
-def where(data):
-    workspace = obj(data.get('workspace'))
-    cwd = workspace.get('current_dir') or data.get('cwd')
-    if not isinstance(cwd, str) or not cwd:
-        return None
-    project = workspace.get('project_dir')
-    root = project.rstrip('/') if isinstance(project, str) else ''
-    if root and (cwd == root or cwd.startswith(root + '/')):
-        label = os.path.basename(root) + cwd[len(root):]
-    elif cwd == os.path.expanduser('~'):
-        label = '~'
-    else:
-        label = os.path.basename(cwd.rstrip('/')) or cwd
-    return f'{CYAN}{label}{RESET}'
-
-
-def render(data, now, windows=None):
-    directory = where(data)
-    parts = [directory] if directory else []
-    if windows is None:
-        windows = buckets(data, now)
-    if windows:
-        for label in LABELS:
-            window = windows.get(label, {})
-            used = window.get('used')
-            deadline = window.get('resets_at')
-            reset = until(deadline - now) if level(used) and deadline is not None else ''
-            parts.append(f'{label} {pct(used)}{reset}')
-    else:
-        parts.append('usage ?')
-    context = data.get('context_window')
-    if isinstance(context, dict):
-        parts.append(f'ctx {pct(context.get("used_percentage"))}')
-    return ' · '.join(parts)
-
-
-def try_lock(handle):
-    """Bound contention between concurrent sessions and live cache writers."""
-    deadline = time.monotonic() + 0.1
-    while True:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return False
-            time.sleep(min(0.01, left))
+    Without an absolute reset the countdown may be an idle session's cached one, which
+    must not look like a new window: with the same usage it can only supply a missing
+    deadline, and with other usage it counts only once the saved deadline has passed.
+    """
+    reset, replaces = absolute_reset(bucket.get('reset_time')), False
+    if reset is None:
+        reset = relative_reset(bucket, now)
+        if reset is not None and old:
+            if old['used'] == used(bucket):
+                return old if old['resets_at'] is not None else dict(old, resets_at=reset, reset_captured_at=now)
+            if old['resets_at'] is not None:
+                replaces = old['resets_at'] <= now  # a new window, however close the two deadlines are
+                if not replaces:
+                    reset = None  # merging keeps the saved deadline
+    new = dict(common.reading(used(bucket), reset, now, now, now), id=bucket_id, fields=kept_fields(bucket))
+    return new if replaces else common.merge_saved(old, new, length)
 
 
 def save(data, now=None):
-    """Keep the first capture of unchanged quota, including its original deadlines."""
+    """Merge the reported windows into the saved ones; returns the merged readings to show, or None."""
     if os.environ.get('AI_USAGES_AGY_PROBE') == '1':
-        return  # A /usage subprocess must not impersonate an interactive session.
-    quota = obj(data.get('quota'))
-    record = {}
-    for bucket_id, bucket in quota.items():
-        if isinstance(bucket_id, str) and isinstance(bucket, dict):
-            record[bucket_id] = {key: bucket[key] for key in
-                                 ('remaining_fraction', 'remaining_amount', 'reset_in_seconds', 'disabled')
-                                 if known(bucket.get(key)) or isinstance(bucket.get(key), bool)}
-            if isinstance(bucket.get('reset_time'), str):
-                record[bucket_id]['reset_time'] = bucket['reset_time'][:40]
-    if not record:
-        return
-    directory = os.environ.get('AI_USAGES_STATE') or os.path.expanduser('~/.local/state/ai-usages')
-    if not os.path.isabs(directory):  # a session's cwd may differ from the notifier's
-        return
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    path = os.path.join(directory, 'agy-statusline.json')
-    with open(os.path.join(directory, 'agy.lock'), 'a') as lock:
-        if not try_lock(lock):
-            return
-        now = time.time() if now is None else now
-        current = {'captured_at': now, 'quota': record}
-        windows = buckets(current, now)
-        if not windows:
-            return
-        try:
-            with open(path, encoding='utf-8') as handle:
-                saved = obj(json.load(handle))
-        except (OSError, ValueError):
-            saved = {}
-        stamp = saved.get('captured_at')
-        if known(stamp) and 0 <= stamp <= now:
-            previous = buckets(saved, stamp)
-            if redraw(previous, windows, now):
-                return previous
-        write_record(path, current)
-        return windows
+        return None  # A /usage subprocess must not impersonate an interactive session.
+    reported = gemini(data.get('quota'))
+    if not reported:
+        return None
+    merged = {}
+
+    def change(record):
+        at = time.time() if now is None else now
+        old = readings(record, at)
+        merged.update(old)
+        for label, (bucket_id, bucket) in reported.items():
+            merged[label] = merge(old.get(label), bucket_id, bucket, at, common.LENGTHS[label])
+        if merged == old:
+            return None  # a redraw repeating (or lowering) known values
+        return {'captured_at': max(kept['captured_at'] for kept in merged.values()),
+                'quota': {kept['id']: dict(kept['fields'], **common.stored_times(kept)) for kept in merged.values()}}
+
+    common.update('agy', 'agy-statusline.json', change)
+    return {label: merged[label] for label in reported} if merged else None
 
 
-def write_record(path, record):
-    directory = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(prefix='.tmp-agy-', dir=directory)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            json.dump(record, handle, allow_nan=False)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+def render(data, now, windows=None):
+    """The line for the merged windows, or for what this session reports when they are not known."""
+    if windows is None:
+        windows = {label: merge(None, bucket_id, bucket, now, common.LENGTHS[label])
+                   for label, (bucket_id, bucket) in gemini(data.get('quota')).items()}
+    return common.line(data, windows, now)
 
 
-def main():
-    try:
-        data = json.load(sys.stdin)
-    except ValueError:
-        data = None
-    if not isinstance(data, dict):
-        print('status: bad input')
-        return
-    windows = None
-    try:
-        windows = save(data)
-    except Exception:
-        pass
-    try:
-        print(render(data, time.time(), windows))
-    except Exception:
-        print('status: error')
+def load_common():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'statusline_common.py')
+    spec = importlib.util.spec_from_file_location('ai_usages_statusline_common', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        common = load_common()
+        common.run(render, save)
+    except Exception:
+        print('status: error')

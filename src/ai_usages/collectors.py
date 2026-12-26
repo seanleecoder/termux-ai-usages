@@ -4,7 +4,7 @@ A provider is a dict:
     {'id', 'name', 'captured_at': epoch|None, 'windows': [window], 'note': str|None}
 and a window is
     {'label', 'used': percent|None, 'resets_at': epoch|None}.
-Claude windows also carry their own `captured_at`.
+Claude and Antigravity windows also carry their own `captured_at`.
 `used` is the percent of the window already consumed, for every tool. A missing
 value stays None, never 0. Nothing besides these numbers is kept: prompts,
 history, paths and credentials are never read into the result.
@@ -25,10 +25,10 @@ import subprocess
 import time
 from contextlib import ExitStack, contextmanager, suppress
 
-from . import __version__, agy_statusline
-from .claude_tee import SAME_WINDOW, WINDOWS, known as finite, merge_window, reading
+from . import __version__, agy_statusline, claude_statusline, statusline_common
 from .notify import usage_text
 from .state import child_env, read_json, write_json
+from .statusline_common import LENGTHS, SAME_WINDOW, known as finite, merge_window
 
 POLL_INTERVAL = 10 * 60  # seconds between live reads of each tool
 
@@ -100,7 +100,7 @@ def run_usage(name, command, parse, timeout, cwd, env):
 
 LIVE_LABEL = re.compile(r'\?|\d+(?:\.\d+)?[dhm]')
 LIVE_WINDOW = {'label', 'used', 'resets_at', 'captured_at'}
-LIVE_OPTIONAL = {'claude': {'reset_hour', 'dropped_from'}}
+LIVE_OPTIONAL = {'claude': {'reset_hour', 'dropped_from'}, 'agy': {'dropped_from'}}
 LIVE_RECORD = {'captured_at', 'windows'}
 
 
@@ -117,7 +117,7 @@ def live_window(ident, window, latest):
         return False
     if ident == 'codex':  # reports any window length, and may leave out a percentage
         return LIVE_LABEL.fullmatch(label) is not None
-    return label in agy_statusline.LABELS and used is not None and (ident != 'agy' or used <= 100 and reset != 0)
+    return label in LENGTHS and used is not None and (ident != 'agy' or used <= 100 and reset != 0)
 
 
 def live_reading(ident, record, now):
@@ -218,7 +218,7 @@ class LivePoller:
             if self.state:
                 with suppress(OSError):  # not every file system has locks
                     handle = stack.enter_context(open(os.path.join(self.state, f'{self.ident}.lock'), 'a'))
-                    held = agy_statusline.try_lock(handle)
+                    held = statusline_common.try_lock(handle)
             yield held
 
     def publish(self, reading, now):
@@ -233,11 +233,6 @@ class LivePoller:
 
 
 # Claude Code ---------------------------------------------------------------
-
-CLAUDE_WINDOWS = (('five_hour', '5h'), ('seven_day', '7d'))
-CLAUDE_LENGTHS = {label: WINDOWS[key] for key, label in CLAUDE_WINDOWS}
-RESET_PRECISION = 60  # /usage prints minutes at best
-
 
 MONTHS = {name: number for number, name in enumerate(
     ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'), 1)}
@@ -297,12 +292,17 @@ def claude_usage_windows(text, now):
     return [windows[label] for label in ('5h', '7d') if label in windows]
 
 
+# Session readings merged with live ones: Claude Code and Antigravity ----------
+
+RESET_PRECISION = 60  # /usage prints minutes at best
+
+
 def confirms(live, saved):
     """True when a live percentage can be the saved one: shown the same, or its decimals cut off."""
     return usage_text(live) == usage_text(saved) or (float(live).is_integer() and 0 < saved - live < 1)
 
 
-def resolve_claude_reset(saved, live, now):
+def resolve_reset(saved, live, now):
     """`live` with the reset time that its hour-only text allows, using the status line's when it fits."""
     hour = live.get('reset_hour')
     if hour is None:
@@ -340,7 +340,7 @@ def predates_drop(saved, live, length):
     return abs(saved['resets_at'] - end) <= SAME_WINDOW
 
 
-def merge_claude_usage(saved, live, now, live_every, length):
+def merge_usage(saved, live, now, live_every, length):
     """Merge a window for display, using the status line's precise reset when it fits.
 
     A live read at least as new as the saved reading wins even when it is lower: the server
@@ -350,13 +350,16 @@ def merge_claude_usage(saved, live, now, live_every, length):
     """
     if live is None:
         return saved
-    live = resolve_claude_reset(saved, live, now)
+    live = resolve_reset(saved, live, now)
     if saved is None:
         return live
     at, saved_reset, live_reset = live['captured_at'], saved['resets_at'], live['resets_at']
     if at < (saved['captured_at'] or 0):
         if saved_reset is not None and saved_reset <= saved['captured_at']:
             return live  # already over when it was drawn
+        if (saved_reset is not None and live_reset is not None and live_reset <= saved['captured_at']
+                and saved_reset - live_reset > RESET_PRECISION):
+            return saved  # the polled window was over by then, however close the two resets are
         if predates_drop(saved, live, length):
             return live
         if (saved_reset is None and live_reset is None and saved['used'] < live['used']
@@ -381,7 +384,7 @@ def merge_claude_usage(saved, live, now, live_every, length):
     return dict(live, used=max(saved['used'], live['used']), resets_at=saved_reset if keep else live_reset)
 
 
-def merge_claude_live(reading, earlier):
+def merge_live_windows(reading, earlier):
     """The later reading of each window. Polls already recorded any drop, so nothing is inferred here."""
     if earlier is None:
         return reading
@@ -391,54 +394,45 @@ def merge_claude_live(reading, earlier):
         if label not in windows or window['captured_at'] >= windows[label]['captured_at']:
             windows[label] = window
     return {'captured_at': max(reading['captured_at'], earlier['captured_at']),
-            'windows': [windows[label] for label in CLAUDE_LENGTHS if label in windows]}
+            'windows': [windows[label] for label in LENGTHS if label in windows]}
 
 
-class Claude:
-    """Claude Code usage merged by window from two sources.
+class SessionTool:
+    """A tool whose status line saves the usage that its sessions see, merged by window with live polls.
 
-    Status line: claude.json, saved by claude_tee.py whenever a session redraws it.
-    Live: `claude -p /usage --no-session-persistence` (no model turn, no transcript).
-    It can leave out a window, which then keeps its earlier reading and age.
-    Claude runs with TZ=UTC so its reset times can be read without a time zone
-    database, and without this process's BUN_OPTIONS, whose relative --preload
-    only resolves from the directory the parent session started in.
+    Its script's `readings(record, now)` returns the saved readings by label. A poll can
+    leave out a window, which then keeps its earlier reading and age.
     """
 
-    def __init__(self, state, every=POLL_INTERVAL, command=None, timeout=60, clock=None):
+    ident = script = saved_name = None
+    arguments = ()  # of the CLI's usage command, which makes no model turn
+
+    def __init__(self, state=None, every=POLL_INTERVAL, command=None, timeout=60, clock=None):
         self.state, self.timeout = state, timeout
         self.command = list(command) if command else None
-        self.poller = LivePoller('claude', state, every, clock, merge_claude_live, self.combine)
+        self.poller = LivePoller(self.ident, state, every, clock, merge_live_windows, self.combine)
 
     def command_line(self):
-        """The /usage command, or None when Claude Code is not installed."""
+        """The usage command, or None when the CLI is not installed."""
         if self.command:
             return self.command
-        path = tool('claude')
-        return [path, '-p', '/usage', '--no-session-persistence'] if path else None
+        path = tool(self.ident)
+        return [path, *self.arguments] if path else None
 
-    def run(self, command, now):
-        env = child_env(state=self.state)
-        env.pop('BUN_OPTIONS', None)
-        env['TZ'] = 'UTC'
-        return run_usage('claude', command, lambda text: claude_usage_windows(text, now), self.timeout, self.state, env)
-
-    def saved(self):
-        """The status line's reading of each window, by label."""
-        record = read_json(os.path.join(self.state, 'claude.json'))
-        return {label: reading(record, key) for key, label in CLAUDE_WINDOWS}
+    def record(self):
+        return read_json(os.path.join(self.state, self.saved_name)) if self.state else None
 
     def combine(self, new, earlier):
         """A new poll merged with the earlier ones, noting the high that a drop came from."""
-        saved = self.saved()
+        saved = self.script.readings(self.record(), new['captured_at'])
         before = {window['label']: window for window in earlier['windows']} if earlier else {}
         windows = []
         for window in new['windows']:
             label = window['label']
-            high = dropped_from(window, (before.get(label), saved[label]), CLAUDE_LENGTHS[label])
+            high = dropped_from(window, (before.get(label), saved.get(label)), LENGTHS[label])
             windows.append(window if high is None else dict(window, dropped_from=high))
         new = dict(new, windows=windows)
-        return merge_claude_live(earlier, new) if earlier else new
+        return merge_live_windows(earlier, new) if earlier else new
 
     def collect(self, now, force=False):
         """The merged readings, each window with its own capture time."""
@@ -450,15 +444,35 @@ class Claude:
 
         polled = self.poller.update(now, force, read if command else None)
         live = {w['label']: w for w in polled['windows']} if polled else {}
+        record = self.record()  # before taking the time, which nothing saved may be later than
         now = self.poller.time(now)
-        kept = {label: merge_claude_usage(saved, live.get(label), now, self.poller.every, CLAUDE_LENGTHS[label])
-                for label, saved in self.saved().items()}
+        saved = self.script.readings(record, now)
+        kept = {label: merge_usage(saved.get(label), live.get(label), now, self.poller.every, length)
+                for label, length in LENGTHS.items()}
         if not any(kept.values()):
-            return no_data('claude', self.poller.error) if command else None
+            return no_data(self.ident, self.poller.error) if command else None
         empty = {'used': None, 'resets_at': None, 'captured_at': None}
         windows = [{'label': label, **{key: (window or empty)[key] for key in empty}} for label, window in kept.items()]
         captured = max((w['captured_at'] for w in windows if w['captured_at'] is not None), default=None)
-        return provider('claude', captured, windows, self.poller.error)
+        return provider(self.ident, captured, windows, self.poller.error)
+
+
+class Claude(SessionTool):
+    """Claude Code. It writes no transcript for this command.
+
+    Claude runs with TZ=UTC so its reset times can be read without a time zone
+    database, and without this process's BUN_OPTIONS, whose relative --preload
+    only resolves from the directory the parent session started in.
+    """
+
+    ident, script, saved_name = 'claude', claude_statusline, 'claude.json'
+    arguments = '-p', '/usage', '--no-session-persistence'
+
+    def run(self, command, now):
+        env = child_env(state=self.state)
+        env.pop('BUN_OPTIONS', None)
+        env['TZ'] = 'UTC'
+        return run_usage('claude', command, lambda text: claude_usage_windows(text, now), self.timeout, self.state, env)
 
 
 # Codex ---------------------------------------------------------------------
@@ -791,12 +805,6 @@ class Codex:
 
 # Antigravity ---------------------------------------------------------------
 
-def agy_rows(windows):
-    """Known Gemini windows in display order."""
-    return [{'label': label, 'used': windows[label]['used'], 'resets_at': windows[label]['resets_at']}
-            for label in agy_statusline.LABELS if label in windows]
-
-
 def agy_windows(text):
     """Windows from `agy -p /usage` lines: group, window, percent REMAINING, reset time."""
     windows = {}
@@ -818,52 +826,14 @@ def agy_windows(text):
         else:
             continue
         windows[short] = {'used': used, 'resets_at': agy_statusline.absolute_reset(reset)}
-    return agy_rows(windows)
+    return [dict(windows[label], label=label) for label in LENGTHS if label in windows]
 
 
-def agy_statusline_provider(record):
-    """The Gemini provider from <state>/agy-statusline.json (saved by agy_statusline.py), or None."""
-    if not isinstance(record, dict) or not finite(record.get('captured_at')) or record['captured_at'] < 0:
-        return None
-    rows = agy_rows(agy_statusline.buckets(record, record['captured_at']))
-    return provider('agy', record['captured_at'], rows) if rows else None
+class Antigravity(SessionTool):
+    """Antigravity (agy): its Gemini quota. Headless runs like this one draw no status line."""
 
-
-def agy_conflict(hook, live, now):
-    """A redraw cannot confirm a same-window drop. One timestamp covers both windows."""
-    confirmed = {w['label']: w for w in live['windows']}
-    for window in hook['windows']:
-        prior = confirmed.get(window['label'])
-        reset = window['resets_at']
-        if not prior or reset is None or prior['resets_at'] is None:
-            continue
-        if reset <= now and reset < prior['resets_at']:
-            return True
-        if (prior['resets_at'] > now and abs(reset - prior['resets_at']) <= agy_statusline.RESET_TOLERANCE
-                and round(prior['used'] - window['used'], 10) > 1):
-            return True
-    return False
-
-
-class Antigravity:
-    """Combine the last successful Gemini poll and later, non-conflicting session changes.
-
-    Status line: agy-statusline.json, saved by agy_statusline.py. Live: `agy -p /usage`.
-    Session changes never postpone a poll: headless agy runs draw no status line.
-    """
-
-    def __init__(self, every=POLL_INTERVAL, command=None, timeout=60, state=None, clock=None):
-        self.timeout, self.state = timeout, state
-        self.command = list(command) if command else None
-        self.poller = LivePoller('agy', state, every, clock)
-        self.live = self.hook = None  # the last live reading seen, and a status line reading accepted after it
-
-    def command_line(self):
-        """The /usage command, or None when agy is not installed."""
-        if self.command:
-            return self.command
-        path = tool('agy')
-        return [path, '-p', '/usage'] if path else None
+    ident, script, saved_name = 'agy', agy_statusline, 'agy-statusline.json'
+    arguments = '-p', '/usage'
 
     def run(self, command, now):
         env = child_env(state=self.state)
@@ -871,51 +841,12 @@ class Antigravity:
         env['AI_USAGES_AGY_PROBE'] = '1'
         return run_usage('agy', command, agy_windows, self.timeout, self.state, env)
 
-    def from_statusline(self, now):
-        if not self.state:
-            return None
-        hook = agy_statusline_provider(read_json(os.path.join(self.state, 'agy-statusline.json')))
-        return hook if hook and hook['captured_at'] <= now else None
-
-    def merge(self, live, now):
-        """A live success wins through completion, including ties with a hook write."""
-        if self.hook and self.hook['captured_at'] > now:
-            self.hook = None
-        if live != self.live:
-            self.live = live
-            if live and self.hook and (self.hook['captured_at'] <= live['captured_at']
-                                       or agy_conflict(self.hook, live, now)):
-                self.hook = None
-        hook, current = self.from_statusline(now), self.hook or live
-        if hook and not (current and hook['captured_at'] <= current['captured_at']) \
-                and not (live and agy_conflict(hook, live, now)):
-            self.hook = hook
-        if self.hook or not live:
-            return self.hook
-        rows = [{key: w[key] for key in ('label', 'used', 'resets_at')} for w in live['windows']]
-        return provider('agy', live['captured_at'], rows)
-
-    def collect(self, now, force=False):
-        command = self.command_line()
-
-        def read(at):
-            windows, error = self.run(command, at)
-            return windows and {'windows': windows}, error
-
-        live = self.poller.update(now, force, read if command else None)
-        now = self.poller.time(now)
-        polled = command and self.poller.every
-        current = self.merge(live, now) if polled else self.from_statusline(now)
-        if not current:
-            return no_data('agy', self.poller.error) if command else None
-        return dict(current, note=self.poller.error)
-
 
 class Collector:
     def __init__(self, state, codex_home=None, poll_interval=POLL_INTERVAL):
         self.claude = Claude(state, poll_interval, clock=time.time)
         self.codex = Codex(codex_home, poll_interval, state=state, clock=time.time)
-        self.agy = Antigravity(poll_interval, state=state, clock=time.time)
+        self.agy = Antigravity(state, poll_interval, clock=time.time)
 
     def collect(self, now=None, force=False):
         """Every provider in display order, without the tools that are not installed and have no data."""
