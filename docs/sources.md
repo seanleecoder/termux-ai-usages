@@ -45,6 +45,12 @@ Without a reliable reset time the collector relies on observation order.
 Incomplete readings, alternating sessions and cached higher values can still
 disagree with live usage.
 
+## Codex
+
+Codex can report several limits. The main one is shown, and another one only
+while no reading of the main one is known. If a poll reports only another limit,
+the last main reading stays, with its age.
+
 ## Claude Code
 
 Claude usage can drop before its reset. The last live read is kept in

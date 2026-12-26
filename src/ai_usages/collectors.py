@@ -23,7 +23,7 @@ import shutil
 import signal
 import subprocess
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 
 from . import __version__, agy_statusline
 from .claude_tee import SAME_WINDOW, WINDOWS, known as finite, merge_window, reading
@@ -100,33 +100,40 @@ def run_usage(name, command, parse, timeout, cwd, env):
 
 LIVE_LABEL = re.compile(r'\?|\d+(?:\.\d+)?[dhm]')
 LIVE_WINDOW = {'label', 'used', 'resets_at', 'captured_at'}
-LIVE_OPTIONAL = {'reset_hour', 'dropped_from'}
+LIVE_OPTIONAL = {'claude': {'reset_hour', 'dropped_from'}}
+LIVE_RECORD = {'captured_at', 'windows'}
 
 
-def live_window(window, latest):
-    """True for a window that publish could have saved, read no later than `latest`."""
-    if not isinstance(window, dict) or not LIVE_WINDOW <= set(window) <= LIVE_WINDOW | LIVE_OPTIONAL:
+def live_window(ident, window, latest):
+    """True for a window that this tool's collector could have saved, read no later than `latest`."""
+    optional = LIVE_OPTIONAL.get(ident, set())
+    if not isinstance(window, dict) or not LIVE_WINDOW <= set(window) <= LIVE_WINDOW | optional:
         return False
-    if not isinstance(window['label'], str) or not LIVE_LABEL.fullmatch(window['label']):
+    label, used, reset, at = (window[key] for key in ('label', 'used', 'resets_at', 'captured_at'))
+    if not finite(at) or not 0 <= at <= latest or not all(finite(window[key]) for key in optional & set(window)):
         return False
-    if not finite(window['captured_at']) or not 0 <= window['captured_at'] <= latest:
+    if not isinstance(label, str) or (used is not None and not (finite(used) and used >= 0)) \
+            or (reset is not None and not (finite(reset) and reset >= 0)):
         return False
-    return (all(window[key] is None or finite(window[key]) and window[key] >= 0 for key in ('used', 'resets_at'))
-            and all(finite(window[key]) for key in LIVE_OPTIONAL & set(window)))
+    if ident == 'codex':  # reports any window length, and may leave out a percentage
+        return LIVE_LABEL.fullmatch(label) is not None
+    return label in agy_statusline.LABELS and used is not None and (ident != 'agy' or used <= 100 and reset != 0)
 
 
-def live_reading(record, now):
-    """`record` when it is a complete live reading from no later than `now`, else None.
+def live_reading(ident, record, now):
+    """`record` when it is a complete live reading of this tool from no later than `now`, else None.
 
     An unknown key makes it invalid, so the file never holds more than usage numbers.
     """
-    if not isinstance(record, dict) or not {'captured_at', 'windows'} <= set(record) <= {
-            'captured_at', 'windows', 'preferred'}:
+    allowed = LIVE_RECORD | {'preferred'} if ident == 'codex' else LIVE_RECORD
+    if not isinstance(record, dict) or not LIVE_RECORD <= set(record) <= allowed:
         return None
     at, windows = record['captured_at'], record['windows']
     if not finite(at) or not 0 <= at <= now or not isinstance(record.get('preferred', False), bool):
         return None
-    if not isinstance(windows, list) or not all(live_window(window, at) for window in windows):
+    if not isinstance(windows, list) or not all(live_window(ident, window, at) for window in windows):
+        return None
+    if ident != 'codex' and len({window['label'] for window in windows}) < len(windows):
         return None
     return record if any(window['used'] is not None for window in windows) else None
 
@@ -143,12 +150,14 @@ class LivePoller:
     such as `ai-usages status`; 0 turns live readings off. A success is kept in
     <state>/<ident>-live.json as {'captured_at', 'windows', optional 'preferred'}, where
     `captured_at` is the time the last poll ended and each window has its own. Without a
-    state directory it stays in memory. `combine(reading, earlier)` returns what to keep of
-    a new reading and the last known one.
+    state directory it stays in memory. `merge(reading, earlier)` returns what to keep of
+    two successful readings, and `combine`, by default the same, of a new poll and the last
+    known reading. `earlier` can be None.
     """
 
-    def __init__(self, ident, state=None, every=POLL_INTERVAL, clock=None, combine=newest):
-        self.ident, self.state, self.every, self.clock, self.combine = ident, state, every, clock, combine
+    def __init__(self, ident, state=None, every=POLL_INTERVAL, clock=None, merge=newest, combine=None):
+        self.ident, self.state, self.every, self.clock = ident, state, every, clock
+        self.merge, self.combine = merge, combine or merge
         self.path = os.path.join(state, f'{ident}-live.json') if state else None
         self.reading = None
         self.checked_at = None
@@ -190,28 +199,27 @@ class LivePoller:
             self.reading = None
 
     def load(self, now):
-        return live_reading(read_json(self.path), now) if self.path else None
+        return live_reading(self.ident, read_json(self.path), now) if self.path else None
 
     def adopt(self, reading):
-        """Take over a poll that another process saved, unless this one knows a later one."""
-        if reading is None or self.reading and reading['captured_at'] < self.reading['captured_at']:
+        """Take over what another process saved. Only a later poll moves the next one."""
+        if reading is None:
             return
-        self.reading = reading
-        if self.checked_at is None or reading['captured_at'] > self.checked_at:
-            self.checked_at, self.error = reading['captured_at'], None
+        at, later = reading['captured_at'], self.reading is None or reading['captured_at'] > self.reading['captured_at']
+        self.reading = self.merge(reading, self.reading)
+        if later and (self.checked_at is None or at > self.checked_at):
+            self.checked_at, self.error = at, None
 
     @contextmanager
     def locked(self):
-        """True while holding the lock that the tool's status line also takes, else False."""
-        try:
-            handle = open(os.path.join(self.state, f'{self.ident}.lock'), 'a') if self.state else None
-        except OSError:
-            handle = None
-        if handle is None:
-            yield False
-            return
-        with handle:
-            yield agy_statusline.try_lock(handle)
+        """True while holding the lock that the tool's status line also takes, False when that is not possible."""
+        with ExitStack() as stack:
+            held = False
+            if self.state:
+                with suppress(OSError):  # not every file system has locks
+                    handle = stack.enter_context(open(os.path.join(self.state, f'{self.ident}.lock'), 'a'))
+                    held = agy_statusline.try_lock(handle)
+            yield held
 
     def publish(self, reading, now):
         """Keep and share a successful poll. Only this short step is locked, never a running CLI."""
@@ -373,6 +381,19 @@ def merge_claude_usage(saved, live, now, live_every, length):
     return dict(live, used=max(saved['used'], live['used']), resets_at=saved_reset if keep else live_reset)
 
 
+def merge_claude_live(reading, earlier):
+    """The later reading of each window. Polls already recorded any drop, so nothing is inferred here."""
+    if earlier is None:
+        return reading
+    windows = {window['label']: window for window in reading['windows']}
+    for window in earlier['windows']:
+        label = window['label']
+        if label not in windows or window['captured_at'] >= windows[label]['captured_at']:
+            windows[label] = window
+    return {'captured_at': max(reading['captured_at'], earlier['captured_at']),
+            'windows': [windows[label] for label in CLAUDE_LENGTHS if label in windows]}
+
+
 class Claude:
     """Claude Code usage merged by window from two sources.
 
@@ -387,7 +408,7 @@ class Claude:
     def __init__(self, state, every=POLL_INTERVAL, command=None, timeout=60, clock=None):
         self.state, self.timeout = state, timeout
         self.command = list(command) if command else None
-        self.poller = LivePoller('claude', state, every, clock, self.combine)
+        self.poller = LivePoller('claude', state, every, clock, merge_claude_live, self.combine)
 
     def command_line(self):
         """The /usage command, or None when Claude Code is not installed."""
@@ -408,18 +429,16 @@ class Claude:
         return {label: reading(record, key) for key, label in CLAUDE_WINDOWS}
 
     def combine(self, new, earlier):
-        """The later reading of each window, together with the high that a drop came from."""
+        """A new poll merged with the earlier ones, noting the high that a drop came from."""
         saved = self.saved()
-        windows = {w['label']: w for w in earlier['windows']} if earlier else {}
+        before = {window['label']: window for window in earlier['windows']} if earlier else {}
+        windows = []
         for window in new['windows']:
             label = window['label']
-            before = windows.get(label)
-            if before and before['captured_at'] > window['captured_at']:
-                continue
-            high = dropped_from(window, (before, saved[label]), CLAUDE_LENGTHS[label])
-            windows[label] = window if high is None else dict(window, dropped_from=high)
-        captured = max(new['captured_at'], earlier['captured_at'] if earlier else 0)
-        return {'captured_at': captured, 'windows': [windows[label] for label in CLAUDE_LENGTHS if label in windows]}
+            high = dropped_from(window, (before.get(label), saved[label]), CLAUDE_LENGTHS[label])
+            windows.append(window if high is None else dict(window, dropped_from=high))
+        new = dict(new, windows=windows)
+        return merge_claude_live(earlier, new) if earlier else new
 
     def collect(self, now, force=False):
         """The merged readings, each window with its own capture time."""
@@ -561,6 +580,19 @@ def codex_live(result):
     return {'windows': windows, 'preferred': limit_id in PREFERRED} if windows else None
 
 
+def codex_read_at(reading):
+    """When the windows were read; a later poll may have reported only another bucket."""
+    return reading['windows'][0]['captured_at']
+
+
+def merge_codex_live(reading, earlier):
+    """The main bucket's latest windows, or another bucket's while there are none, and the last poll's time."""
+    if earlier is None:
+        return reading
+    kept = max(reading, earlier, key=lambda each: (each.get('preferred', False), codex_read_at(each)))
+    return dict(kept, captured_at=max(reading['captured_at'], earlier['captured_at']))
+
+
 def rpc_reply(line):
     """(result, error) when `line` is the reply to request 1, else None (other or undecodable lines)."""
     try:
@@ -661,7 +693,7 @@ class Codex:
                                  or os.path.expanduser('~/.codex'))
         self.needs_cli = live is None
         self.live = live or (lambda: codex_rate_limits(cwd=state, home=self.home))
-        self.poller = LivePoller('codex', state, every, clock)
+        self.poller = LivePoller('codex', state, every, clock, merge_codex_live)
         self.files = {}   # path -> (inode, offset of the first unread complete line)
         self.events = {}  # limit_id -> newest logged (timestamp, limit_id, windows)
         self.cold_done = False
@@ -747,7 +779,7 @@ class Codex:
         events = list(self.events.values())
         if live:
             windows = [{key: w[key] for key in ('label', 'used', 'resets_at')} for w in live['windows']]
-            events.append((live['captured_at'], 'codex' if live.get('preferred') else 'other', windows))
+            events.append((codex_read_at(live), 'codex' if live.get('preferred') else 'other', windows))
         # The newest event of the main bucket (no limit_id, or 'codex'; a tie goes to 'codex'),
         # and another bucket only when there is none.
         preferred = [event for event in events if event[1] in PREFERRED]

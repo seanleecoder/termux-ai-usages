@@ -1,4 +1,5 @@
 import argparse
+import errno
 import fcntl
 import functools
 import io
@@ -517,6 +518,23 @@ class ClaudeLiveTest(TempState):
         with mock.patch.object(collectors, 'tool', return_value=None):
             self.assertEqual(shown(good, command=None), 40)
 
+    def test_a_partial_poll_by_status_keeps_a_window_that_could_not_be_saved(self):
+        reset = NOW + 86400
+        self.save_weekly(100, reset, NOW - 60)
+        live = self.polls([('5h', 21, None), ('7d', 62, reset)], None, [('5h', 40, None)])
+        with mock.patch.object(collectors, 'write_json', side_effect=PermissionError):
+            live.collect(NOW)
+        self.polls([('5h', 39, None)]).collect(NOW + 60, force=True)
+        self.assertNotIn('7d', self.stored_live())
+        self.save_weekly(99, reset, NOW + 70)  # an idle session's number from before the drop
+        for offset, note in ((90, None), (660, 'live read failed')):
+            provider = live.collect(NOW + offset)
+            self.assertEqual((provider['windows'][0]['used'], self.weekly(provider), provider['note']),
+                             (39, (62, reset, NOW), note))
+        live.collect(NOW + 1260)
+        self.assertEqual({label: (w['used'], w.get('dropped_from')) for label, w in self.stored_live().items()},
+                         {'5h': (40, None), '7d': (62, 100)})
+
     def test_unwritable_live_file_keeps_the_read_in_memory(self):
         reset = NOW + 86400
         self.save_weekly(100, reset, NOW - 60)
@@ -727,6 +745,43 @@ class CodexLiveTest(unittest.TestCase):
             saved = read(os.path.join(state, 'codex-live.json'))
         self.assertIs(json.loads(saved)['preferred'], False)
         self.assertNotIn('acct-secret', saved)
+
+    def polls(self, state, *answers):
+        """A collector without logs whose polls report (limit id, percent)."""
+        live = mock.Mock(side_effect=[({'rateLimits': {'limitId': bucket, 'primary': {
+            'usedPercent': used, 'windowDurationMins': 300}}}, None) for bucket, used in answers])
+        return collectors.Codex(os.path.join(state, 'codex'), live=live, state=state), live
+
+    def shown(self, codex, offset, **options):
+        provider = codex.collect(NOW + offset, **options)
+        return provider['windows'][0]['used'], provider['captured_at'] - NOW
+
+    def test_a_poll_with_only_another_bucket_keeps_the_main_one(self):
+        with tempfile.TemporaryDirectory() as state:
+            codex, live = self.polls(state, ('codex', 23), ('other', 70), ('codex', 45))
+            self.assertEqual(self.shown(codex, 0), (23, 0))
+            self.assertEqual(self.shown(codex, 600), (23, 0))
+            restarted, unused = self.polls(state)
+            for each in (codex, restarted):  # the poll still counts for the schedule
+                self.assertEqual(self.shown(each, 1199), (23, 0))
+            self.assertEqual((live.call_count, unused.call_count), (2, 0))
+            day = os.path.join(state, 'codex', 'sessions', time.strftime('%Y/%m/%d', time.localtime(NOW)))
+            os.makedirs(day)
+            with open(os.path.join(day, 'rollout-a.jsonl'), 'w') as handle:
+                handle.write(codex_line(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(NOW + 300)), primary=30))
+            self.assertEqual(self.shown(codex, 1199), (30, 300))  # newer than the main reading
+            self.assertEqual(self.shown(codex, 1200), (45, 1200))
+
+    def test_another_bucket_polled_by_status_keeps_a_main_one_that_could_not_be_saved(self):
+        with tempfile.TemporaryDirectory() as state:
+            codex, live = self.polls(state, ('codex', 23), ('other', 71))
+            with mock.patch.object(collectors, 'write_json', side_effect=OSError):
+                self.assertEqual(self.shown(codex, 0), (23, 0))
+            self.assertEqual(self.shown(self.polls(state, ('other', 70))[0], 60, force=True), (70, 60))
+            self.assertEqual(self.shown(codex, 659), (23, 0))
+            self.assertEqual(live.call_count, 1)
+            self.assertEqual(self.shown(codex, 660), (23, 0))
+            self.assertEqual(self.shown(self.polls(state)[0], 700), (23, 0))
 
     def test_an_answer_without_limits_is_an_error(self):
         live = mock.Mock(return_value=({'rateLimits': {'primary': {}}}, None))
@@ -1196,6 +1251,15 @@ class LivePollTest(unittest.TestCase):
         self.assertEqual(poll.call_count, 3)
 
     @for_every_tool
+    def test_a_clock_set_back_to_before_a_failed_poll_polls_at_once(self, ident):
+        tool, poll = self.client(ident)
+        self.check(tool, 0, 30, 0)
+        poll.used = None
+        self.check(tool, 600, 30, 0, 'poll failed')
+        poll.used = 40
+        self.check(tool, 300, 40, 300)
+
+    @for_every_tool
     def test_a_poll_by_status_is_shared_and_moves_the_next_one(self, ident):
         tool, poll = self.client(ident)
         self.check(tool, 0, 30, 0)
@@ -1279,6 +1343,37 @@ class LivePollTest(unittest.TestCase):
                 self.assertEqual(read_json(self.path(ident))['captured_at'], NOW)
 
     @for_every_tool
+    def test_a_live_file_that_the_tool_cannot_have_saved_is_ignored(self, ident):
+        short = {'label': '5h', 'used': 70, 'resets_at': self.RESET, 'captured_at': NOW - 60}
+        week = dict(short, label='7d')
+        both = {'windows': [short, week]}
+        null = {'windows': [dict(short, used=None), week]}
+        records = {'null usage': null, 'label': {'windows': [short, dict(week, label='9h')]},
+                   'repeated label': {'windows': [short, short]}, 'preferred': dict(both, preferred=True)}
+        if ident == 'agy':
+            records.update({'above 100': {'windows': [dict(short, used=101)]},
+                            'no time': {'windows': [dict(short, resets_at=0)]}})
+        if ident == 'codex':
+            records = {}
+        if ident != 'claude':
+            main = {'preferred': True} if ident == 'codex' else {}
+            records.update({key: dict(main, windows=[dict(short, **{key: 1})]) for key in ('dropped_from', 'reset_hour')})
+
+        def save(record):
+            with open(self.path(ident), 'w') as handle:
+                json.dump(dict(record, captured_at=NOW - 60), handle)
+
+        self.session(ident, 35, NOW - 90)
+        for name, record in records.items():
+            with self.subTest(name):
+                save(record)
+                self.check(self.client(ident, None)[0], 0, 35, -90, 'poll failed', force=True)
+        save(both if ident != 'codex' else {'windows': [short, dict(week, used=None)], 'preferred': True})
+        self.check(self.client(ident, None)[0], 0, 70, -60, 'poll failed', force=True)
+        self.session(ident, 75, NOW - 30)  # merges with the live reading
+        self.check(self.client(ident, None)[0], 0, 75, -30, 'poll failed', force=True)
+
+    @for_every_tool
     def test_the_live_file_is_private_and_holds_only_usage_numbers(self, ident):
         self.client(ident)[0].collect(NOW)
         expected = {'captured_at': NOW, 'windows': [
@@ -1291,7 +1386,8 @@ class LivePollTest(unittest.TestCase):
     @for_every_tool
     def test_a_reading_that_cannot_be_saved_stays_in_memory(self, ident):
         for name, problem in (('write', mock.patch.object(collectors, 'write_json', side_effect=OSError)),
-                              ('busy lock', mock.patch.object(agy_statusline, 'try_lock', return_value=False))):
+                              ('busy lock', mock.patch.object(agy_statusline, 'try_lock', return_value=False)),
+                              ('no locks', mock.patch.object(fcntl, 'flock', side_effect=OSError(errno.EOPNOTSUPP, '')))):
             with self.subTest(name):
                 tool, poll = self.client(ident)
                 with problem:
