@@ -3,9 +3,11 @@ import io
 import json
 import os
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
@@ -25,6 +27,9 @@ def read(path):
 # The Claude Code status line whose format agy_statusline.py must match: the bundled one,
 # unless AI_USAGES_CLAUDE_STATUSLINE names another.
 STATUSLINE = os.environ.get('AI_USAGES_CLAUDE_STATUSLINE') or claude_statusline.__file__
+
+
+RESET = 1797145430  # 2026-12-13T07:03:50Z
 
 
 def agy_payload(**quota):
@@ -60,6 +65,13 @@ class AgyStatuslineTest(unittest.TestCase):
                 self.assertFalse(os.path.exists(os.path.join(workspace, 'state')))
                 self.assertEqual(os.path.exists(default), override == '')
 
+    def test_a_real_drop_shows_at_once(self):
+        week = {'reset_time': '2099-01-01T00:00:00Z'}
+        self.run_script(agy_payload(**{'gemini-weekly': dict(week, remaining_fraction=0.1)}))
+        line = self.run_script(agy_payload(**{'gemini-weekly': dict(week, remaining_fraction=0.8)})).stdout
+        self.assertIn('7d 20% ', line)
+        self.assertEqual(round(self.saved(time.time(), '7d')[0]), 90)  # until a poll confirms the drop
+
     def test_same_format_as_claude(self):
         agy = agy_payload(**{'gemini-weekly': {'remaining_fraction': 0.39, 'reset_in_seconds': 3 * 86400 + 5},
                              'gemini-5h': {'remaining_fraction': 0.66, 'reset_in_seconds': 600},
@@ -84,12 +96,103 @@ class AgyStatuslineTest(unittest.TestCase):
 
     def test_saves_only_quota_numbers(self):
         self.run_script(agy_payload(**{'gemini-weekly': {'remaining_fraction': 0.5, 'reset_time': '2026-12-13T07:03:50Z',
-                                                         'note': 'drop me'}}))
+                                                         'note': 'drop me'},
+                                       'claude-5h': {'remaining_fraction': 0.1}}))
         text = read(os.path.join(self.tmp.name, 'agy-statusline.json'))
         self.assertNotIn('example.com', text)
         self.assertNotIn('drop me', text)
-        self.assertEqual(json.loads(text)['quota'], {'gemini-weekly': {'remaining_fraction': 0.5,
-                                                                       'reset_time': '2026-12-13T07:03:50Z'}})
+        saved = json.loads(text)
+        self.assertEqual(saved, {'captured_at': saved['captured_at'], 'quota': {'gemini-weekly': {
+            'remaining_fraction': 0.5, 'reset_time': '2026-12-13T07:03:50Z', 'captured_at': saved['captured_at'],
+            'resets_at': RESET}}})
+
+    def draw(self, now, used, reset=None, left=None, bucket='gemini-5h', **more):
+        """Save one session's reading; returns its line."""
+        payload = agy_payload(**{bucket: {'remaining_fraction': 1 - used / 100, 'reset_time': reset,
+                                          'reset_in_seconds': left}}, **more)
+        agy_statusline.save(payload, now)
+        return agy_statusline.render(payload, now)
+
+    def saved(self, now, label='5h'):
+        """The saved (used, reset, capture) of a window."""
+        record = read_json(os.path.join(self.tmp.name, 'agy-statusline.json'))
+        kept = agy_statusline.readings(record, now)[label]
+        return round(kept['used'], 6), kept['resets_at'], kept['captured_at']
+
+    def test_a_countdown_alone_is_never_saved_as_a_deadline(self):
+        path = os.path.join(self.tmp.name, 'agy-statusline.json')
+        for name, (at, used, left), expected in (
+                ('same', (-8000, 60, 7000), (60, RESET, -9000)),
+                ('same, saved one over', (10, 60, 14000), (60, RESET, -9000)),
+                ('higher', (-8000, 70, 8000), (70, RESET, -8000)),
+                ('higher, cached a while ago', (-8000, 70, 17000), (70, RESET, -8000)),
+                ('higher, from an earlier window', (-8000, 90, 600), (60, RESET, -9000)),
+                ('lower', (-8000, 50, 8000), (60, RESET, -9000)),
+                ('lower, just before the deadline', (-1, 10, 1800), (60, RESET, -9000)),
+                ('lower, at the deadline', (0, 10, 1800), (10, None, 0)),
+                ('lower, after the deadline', (10, 10, 1800), (10, None, 10)),
+                ('unusable countdown', (10, 10, -5), (10, None, 10))):
+            with self.subTest(name):
+                with suppress(FileNotFoundError):
+                    os.unlink(path)
+                self.draw(RESET - 9000, 60, '2026-12-13T07:03:50Z')
+                self.draw(RESET + at, used, left=left)
+                self.assertEqual(self.saved(RESET + at), expected[:2] + (RESET + expected[2],))
+                # Whatever an idle session drew, the next window's true value counts.
+                self.draw(RESET + 60, 5, '2026-12-13T12:03:50Z')
+                self.assertEqual(self.saved(RESET + 60), (5, RESET + 18000, RESET + 60))
+
+    def test_a_countdown_never_blocks_a_later_reading(self):
+        self.draw(RESET - 900, 90, '2026-12-13T07:03:50Z')
+        self.assertIn('5h \033[33m60%\033[0m ↻3h53m', self.draw(RESET + 200, 60, left=14000))  # cached by an idle session
+        self.draw(RESET + 260, 5, left=17940)
+        self.assertEqual(self.saved(RESET + 260), (5, None, RESET + 260))
+
+    def test_a_countdown_of_unchanged_usage_shows_but_keeps_the_saved_reading(self):
+        path = os.path.join(self.tmp.name, 'agy-statusline.json')
+        self.draw(100, 60)
+        original = read(path)
+        for at, left in ((100, 1800), (200, 1800), (100 + 86400, 1800)):
+            self.assertIn('5h \033[33m60%\033[0m ↻30m', self.draw(at, 60, left=left))
+            self.assertEqual(read(path), original)
+
+    def test_a_merged_reading_survives_saving(self):
+        self.draw(RESET - 9000, 30, '2026-12-13T07:03:50Z')
+        self.draw(RESET - 8000, 40, left=9000)  # keeps the deadline from the first reading
+        self.draw(RESET - 7000, 50)
+        self.assertEqual(self.saved(RESET), (50, RESET, RESET - 7000))
+        self.draw(RESET - 6000, 50, '1970-01-01T01:30:00Z')  # agy's placeholder is no reset
+        self.draw(RESET - 5000, 20, left=5000)
+        self.assertEqual(self.saved(RESET), (50, RESET, RESET - 7000))
+
+    def test_windows_are_saved_apart_and_the_line_shows_the_reported_ones(self):
+        weekly = {'gemini-weekly': {'remaining_fraction': 0.4, 'reset_time': '2026-12-13T07:03:50Z'}}
+        self.draw(RESET - 9000, 30, '2026-12-13T06:13:50Z', **weekly)
+        self.assertIn('5h 20% · 7d ?', self.draw(RESET - 8000, 20, left=6000))
+        weekly['gemini-weekly']['remaining_fraction'] = 0.3
+        self.draw(RESET - 7000, 10, left=6000, **weekly)
+        self.assertEqual(self.saved(RESET, '5h'), (30, RESET - 3000, RESET - 9000))
+        self.assertEqual(self.saved(RESET, '7d'), (70, RESET, RESET - 7000))
+        self.draw(RESET - 6000, 35, bucket='gemini-pro-5h')
+        quota = read_json(os.path.join(self.tmp.name, 'agy-statusline.json'))['quota']
+        self.assertEqual(sorted(quota), ['gemini-pro-5h', 'gemini-weekly'])
+
+    def test_reads_what_0_4_0_saved(self):
+        path = os.path.join(self.tmp.name, 'agy-statusline.json')
+        with open(path, 'w') as handle:
+            json.dump({'captured_at': RESET - 9000, 'quota': {
+                'gemini-5h': {'remaining_fraction': 0.7, 'reset_in_seconds': 6000},
+                'gemini-weekly': {'remaining_fraction': 0.4, 'reset_in_seconds': 50, 'reset_time': '2026-12-13T07:03:50Z'},
+                'claude-5h': {'remaining_fraction': 0.1}}}, handle)
+        before = read(path)
+        self.assertEqual(self.saved(RESET - 8000), (30, RESET - 3000, RESET - 9000))
+        self.assertEqual(self.saved(RESET - 8000, '7d'), (60, RESET, RESET - 9000))
+        self.draw(RESET - 8000, 20, left=6000)
+        self.assertEqual(read(path), before)
+        self.draw(RESET - 8000, 40, left=6000)
+        self.assertEqual(self.saved(RESET - 8000), (40, RESET - 3000, RESET - 8000))
+        self.assertEqual(self.saved(RESET - 8000, '7d'), (60, RESET, RESET - 9000))
+        self.assertNotIn('claude', read(path))
 
     def test_redraws_keep_original_stamp_and_reset(self):
         path = os.path.join(self.tmp.name, 'agy-statusline.json')
@@ -97,18 +200,21 @@ class AgyStatuslineTest(unittest.TestCase):
         payload = agy_payload(**{'gemini-5h': bucket})
         agy_statusline.save(payload, 100)
         original = read(path)
-        for reset in ('2030-01-01T00:00:01Z', '2030-01-01T00:01:00Z', None):
+        for reset in ('2030-01-01T00:00:00Z', None):
             bucket.update(reset_time=reset, reset_in_seconds=50)
             payload['quota']['other'] = {'remaining_fraction': 0.3}
             agy_statusline.save(payload, 150)
             self.assertEqual(read(path), original)
-        bucket['reset_time'] = '2030-01-01T00:01:01Z'  # tolerance doesn't slide
+        bucket['reset_time'] = '2030-01-01T00:59:00Z'  # a correction, not a new reading
+        agy_statusline.save(payload, 155)
+        self.assertEqual(self.saved(155), (75, 1893459540, 100))
+        bucket['reset_time'] = '2030-01-01T02:00:00Z'  # a new window
         agy_statusline.save(payload, 160)
         self.assertEqual(read_json(path)['captured_at'], 160)
         for bad in ({'other': {}}, {'gemini-5h': {'remaining_fraction': float('nan')}}):
             agy_statusline.save(agy_payload(**bad), 170)
             self.assertEqual(read_json(path)['captured_at'], 160)
-        bucket['remaining_fraction'] = 0.9
+        bucket['remaining_fraction'] = 0.1
         agy_statusline.save(payload, 180)
         self.assertEqual(read_json(path)['captured_at'], 180)
         agy_statusline.save(payload, 100)  # repair a now-future capture
@@ -132,6 +238,70 @@ class AgyStatuslineTest(unittest.TestCase):
             result = self.run_script(agy_payload(**{'gemini-5h': {'remaining_fraction': 0.9}}))
         self.assertIn('5h 10%', result.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, 'agy-statusline.json')))
+
+
+class ScriptTest(unittest.TestCase):
+    """Both scripts as the tools run them: with `python3 -I`, from any directory, and never failing."""
+
+    QUOTA = '{"quota": {"gemini-5h": {"remaining_fraction": 0.3}, "gemini-weekly": {"remaining_fraction": %s}}}'
+    LIMITS = '{"rate_limits": {"five_hour": {"used_percentage": 70}, "seven_day": {"used_percentage": %s}}}'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, 'state')
+        self.cwd = os.path.join(self.tmp.name, 'elsewhere')
+        os.mkdir(self.cwd)
+
+    def scripts(self):
+        for ident, module, payload in (('claude', claude_statusline, self.LIMITS), ('agy', agy_statusline, self.QUOTA)):
+            with self.subTest(tool=ident):
+                yield ident, module.__file__, payload
+            shutil.rmtree(self.state, ignore_errors=True)
+
+    def run_script(self, script, stdin):
+        result = subprocess.run([sys.executable, '-I', '-B', script], input=stdin, capture_output=True, text=True,
+                                cwd=self.cwd, env=dict(os.environ, AI_USAGES_STATE=self.state), timeout=30)
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return result.stdout.replace('\033[33m', '').replace('\033[0m', '')
+
+    def test_runs_from_another_directory_and_saves(self):
+        for ident, script, payload in self.scripts():
+            self.assertEqual(self.run_script(script, payload % 0.9), '5h 70% · 7d 10%\n' if ident == 'agy'
+                             else '5h 70% · 7d 1%\n')
+            self.assertEqual(len([name for name in os.listdir(self.state) if name.endswith('.json')]), 1)
+
+    def test_a_missing_or_broken_shared_file_prints_a_marker(self):
+        for ident, script, payload in self.scripts():
+            copy = shutil.copy(script, self.tmp.name)
+            shared = os.path.join(self.tmp.name, 'statusline_common.py')
+            for text in (None, 'def broken(:', 'raise RuntimeError', ''):
+                with self.subTest(text=text):
+                    if text is not None:
+                        Path(shared).write_text(text, encoding='utf-8')
+                    self.assertEqual(self.run_script(copy, payload % 0.9), 'status: error\n')
+            os.unlink(shared)
+            self.assertFalse(os.path.exists(self.state))
+
+    def test_problems_with_the_state_or_the_input_never_break_the_line(self):
+        for ident, script, payload in self.scripts():
+            for number in ('NaN', '1e309', '1' + '0' * 400, 'true', '"1"'):
+                with self.subTest(number=number):
+                    self.assertEqual(self.run_script(script, payload % number), '5h 70% · 7d ?\n')
+            for text in ('', 'not json', '[1]', '{"unfinished": '):
+                self.assertEqual(self.run_script(script, text), 'status: bad input\n')
+            shutil.rmtree(self.state)
+            os.mkdir(self.state)
+            with open(os.path.join(self.state, f'{ident}.lock'), 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(self.run_script(script, payload % 'null'), '5h 70% · 7d ?\n')
+            self.assertEqual(os.listdir(self.state), [f'{ident}.lock'])
+            os.chmod(self.state, 0o500)
+            try:
+                self.assertEqual(self.run_script(script, payload % 'null'), '5h 70% · 7d ?\n')
+            finally:
+                os.chmod(self.state, 0o700)
+            self.assertEqual(os.listdir(self.state), [f'{ident}.lock'])
 
 
 CODEX_TOML = '''model = "m"

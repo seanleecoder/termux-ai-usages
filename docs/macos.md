@@ -35,8 +35,8 @@ if you use Codex, then run:
 ai-usages install-statuslines
 ```
 
-The three status-line scripts (`claude_statusline.py`, `agy_statusline.py`,
-`claude_tee.py`) use only Python 3.9-compatible stdlib, so `python3 -I` works
+The status-line scripts (`claude_statusline.py`, `agy_statusline.py` and the
+`statusline_common.py` they share) use only Python 3.9-compatible stdlib, so `python3 -I` works
 even when a GUI-launched session resolves `/usr/bin/python3`.
 
 ## 3. Menu bar display and `launchd` supervision
