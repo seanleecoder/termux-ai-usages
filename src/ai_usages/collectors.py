@@ -25,10 +25,10 @@ import subprocess
 import time
 from contextlib import ExitStack, contextmanager, suppress
 
-from . import __version__, agy_statusline
-from .claude_tee import SAME_WINDOW, WINDOWS, known as finite, merge_window, reading
+from . import __version__, agy_statusline, claude_statusline, statusline_common
 from .notify import usage_text
 from .state import child_env, read_json, write_json
+from .statusline_common import LENGTHS, SAME_WINDOW, known as finite, merge_window
 
 POLL_INTERVAL = 10 * 60  # seconds between live reads of each tool
 
@@ -117,7 +117,7 @@ def live_window(ident, window, latest):
         return False
     if ident == 'codex':  # reports any window length, and may leave out a percentage
         return LIVE_LABEL.fullmatch(label) is not None
-    return label in agy_statusline.LABELS and used is not None and (ident != 'agy' or used <= 100 and reset != 0)
+    return label in LENGTHS and used is not None and (ident != 'agy' or used <= 100 and reset != 0)
 
 
 def live_reading(ident, record, now):
@@ -218,7 +218,7 @@ class LivePoller:
             if self.state:
                 with suppress(OSError):  # not every file system has locks
                     handle = stack.enter_context(open(os.path.join(self.state, f'{self.ident}.lock'), 'a'))
-                    held = agy_statusline.try_lock(handle)
+                    held = statusline_common.try_lock(handle)
             yield held
 
     def publish(self, reading, now):
@@ -234,8 +234,6 @@ class LivePoller:
 
 # Claude Code ---------------------------------------------------------------
 
-CLAUDE_WINDOWS = (('five_hour', '5h'), ('seven_day', '7d'))
-CLAUDE_LENGTHS = {label: WINDOWS[key] for key, label in CLAUDE_WINDOWS}
 RESET_PRECISION = 60  # /usage prints minutes at best
 
 
@@ -391,13 +389,13 @@ def merge_claude_live(reading, earlier):
         if label not in windows or window['captured_at'] >= windows[label]['captured_at']:
             windows[label] = window
     return {'captured_at': max(reading['captured_at'], earlier['captured_at']),
-            'windows': [windows[label] for label in CLAUDE_LENGTHS if label in windows]}
+            'windows': [windows[label] for label in LENGTHS if label in windows]}
 
 
 class Claude:
     """Claude Code usage merged by window from two sources.
 
-    Status line: claude.json, saved by claude_tee.py whenever a session redraws it.
+    Status line: claude.json, saved by claude_statusline.py whenever a session redraws it.
     Live: `claude -p /usage --no-session-persistence` (no model turn, no transcript).
     It can leave out a window, which then keeps its earlier reading and age.
     Claude runs with TZ=UTC so its reset times can be read without a time zone
@@ -426,7 +424,7 @@ class Claude:
     def saved(self):
         """The status line's reading of each window, by label."""
         record = read_json(os.path.join(self.state, 'claude.json'))
-        return {label: reading(record, key) for key, label in CLAUDE_WINDOWS}
+        return {label: claude_statusline.reading(record, key) for key, label in claude_statusline.WINDOWS.items()}
 
     def combine(self, new, earlier):
         """A new poll merged with the earlier ones, noting the high that a drop came from."""
@@ -435,7 +433,7 @@ class Claude:
         windows = []
         for window in new['windows']:
             label = window['label']
-            high = dropped_from(window, (before.get(label), saved[label]), CLAUDE_LENGTHS[label])
+            high = dropped_from(window, (before.get(label), saved[label]), LENGTHS[label])
             windows.append(window if high is None else dict(window, dropped_from=high))
         new = dict(new, windows=windows)
         return merge_claude_live(earlier, new) if earlier else new
@@ -451,7 +449,7 @@ class Claude:
         polled = self.poller.update(now, force, read if command else None)
         live = {w['label']: w for w in polled['windows']} if polled else {}
         now = self.poller.time(now)
-        kept = {label: merge_claude_usage(saved, live.get(label), now, self.poller.every, CLAUDE_LENGTHS[label])
+        kept = {label: merge_claude_usage(saved, live.get(label), now, self.poller.every, LENGTHS[label])
                 for label, saved in self.saved().items()}
         if not any(kept.values()):
             return no_data('claude', self.poller.error) if command else None
@@ -794,7 +792,7 @@ class Codex:
 def agy_rows(windows):
     """Known Gemini windows in display order."""
     return [{'label': label, 'used': windows[label]['used'], 'resets_at': windows[label]['resets_at']}
-            for label in agy_statusline.LABELS if label in windows]
+            for label in LENGTHS if label in windows]
 
 
 def agy_windows(text):

@@ -40,6 +40,9 @@ ai-usages uninstall-statuslines
   status_line = ["project-name"]
   ```
 
+Both scripts need `statusline_common.py` beside them. If it is missing, or
+anything else goes wrong, they print `status: error` and never stop the session.
+
 ### Moving a checkout
 
 After moving, run `install-statuslines` from the new checkout. It updates the

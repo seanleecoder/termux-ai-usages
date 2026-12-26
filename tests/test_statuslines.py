@@ -3,6 +3,7 @@ import io
 import json
 import os
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -132,6 +133,70 @@ class AgyStatuslineTest(unittest.TestCase):
             result = self.run_script(agy_payload(**{'gemini-5h': {'remaining_fraction': 0.9}}))
         self.assertIn('5h 10%', result.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, 'agy-statusline.json')))
+
+
+class ScriptTest(unittest.TestCase):
+    """Both scripts as the tools run them: with `python3 -I`, from any directory, and never failing."""
+
+    QUOTA = '{"quota": {"gemini-5h": {"remaining_fraction": 0.3}, "gemini-weekly": {"remaining_fraction": %s}}}'
+    LIMITS = '{"rate_limits": {"five_hour": {"used_percentage": 70}, "seven_day": {"used_percentage": %s}}}'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, 'state')
+        self.cwd = os.path.join(self.tmp.name, 'elsewhere')
+        os.mkdir(self.cwd)
+
+    def scripts(self):
+        for ident, module, payload in (('claude', claude_statusline, self.LIMITS), ('agy', agy_statusline, self.QUOTA)):
+            with self.subTest(tool=ident):
+                yield ident, module.__file__, payload
+            shutil.rmtree(self.state, ignore_errors=True)
+
+    def run_script(self, script, stdin):
+        result = subprocess.run([sys.executable, '-I', '-B', script], input=stdin, capture_output=True, text=True,
+                                cwd=self.cwd, env=dict(os.environ, AI_USAGES_STATE=self.state), timeout=30)
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return result.stdout.replace('\033[33m', '').replace('\033[0m', '')
+
+    def test_runs_from_another_directory_and_saves(self):
+        for ident, script, payload in self.scripts():
+            self.assertEqual(self.run_script(script, payload % 0.9), '5h 70% · 7d 10%\n' if ident == 'agy'
+                             else '5h 70% · 7d 1%\n')
+            self.assertEqual(len([name for name in os.listdir(self.state) if name.endswith('.json')]), 1)
+
+    def test_a_missing_or_broken_shared_file_prints_a_marker(self):
+        for ident, script, payload in self.scripts():
+            copy = shutil.copy(script, self.tmp.name)
+            shared = os.path.join(self.tmp.name, 'statusline_common.py')
+            for text in (None, 'def broken(:', 'raise RuntimeError', ''):
+                with self.subTest(text=text):
+                    if text is not None:
+                        Path(shared).write_text(text, encoding='utf-8')
+                    self.assertEqual(self.run_script(copy, payload % 0.9), 'status: error\n')
+            os.unlink(shared)
+            self.assertFalse(os.path.exists(self.state))
+
+    def test_problems_with_the_state_or_the_input_never_break_the_line(self):
+        for ident, script, payload in self.scripts():
+            for number in ('NaN', '1e309', '1' + '0' * 400, 'true', '"1"'):
+                with self.subTest(number=number):
+                    self.assertEqual(self.run_script(script, payload % number), '5h 70% · 7d ?\n')
+            for text in ('', 'not json', '[1]', '{"unfinished": '):
+                self.assertEqual(self.run_script(script, text), 'status: bad input\n')
+            shutil.rmtree(self.state)
+            os.mkdir(self.state)
+            with open(os.path.join(self.state, f'{ident}.lock'), 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(self.run_script(script, payload % 'null'), '5h 70% · 7d ?\n')
+            self.assertEqual(os.listdir(self.state), [f'{ident}.lock'])
+            os.chmod(self.state, 0o500)
+            try:
+                self.assertEqual(self.run_script(script, payload % 'null'), '5h 70% · 7d ?\n')
+            finally:
+                os.chmod(self.state, 0o700)
+            self.assertEqual(os.listdir(self.state), [f'{ident}.lock'])
 
 
 CODEX_TOML = '''model = "m"

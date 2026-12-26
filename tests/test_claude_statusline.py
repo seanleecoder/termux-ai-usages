@@ -16,7 +16,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 
-from ai_usages import claude_statusline as sl  # noqa: E402
+from ai_usages import claude_statusline, statusline_common as sl  # noqa: E402
 
 NOW = 1_800_000_000
 
@@ -28,7 +28,7 @@ def plain(text):
 
 
 def line(payload):
-    return plain(sl.render(payload, NOW))
+    return plain(claude_statusline.render(payload, NOW))
 
 
 class Render(unittest.TestCase):
@@ -61,7 +61,7 @@ class Render(unittest.TestCase):
         ):
             self.assertEqual(line({'workspace': workspace}), f'{expected} · usage ?', workspace)
         self.assertEqual(line({'cwd': '/src/x'}), 'x · usage ?')
-        self.assertIn(f'{sl.CYAN}x{sl.RESET}', sl.render({'cwd': '/src/x'}, NOW))
+        self.assertIn(f'{sl.CYAN}x{sl.RESET}', claude_statusline.render({'cwd': '/src/x'}, NOW))
 
     def test_missing_rate_limits_is_unknown_not_zero(self):
         self.assertEqual(line({'context_window': {'used_percentage': 5}}), 'usage ? · ctx 5%')
@@ -90,10 +90,10 @@ class Render(unittest.TestCase):
                                                'seven_day': {'used_percentage': 1}}}), '5h 90% ↻1m · 7d 1%')
 
     def test_colour_thresholds(self):
-        out = sl.render({'rate_limits': {'five_hour': {'used_percentage': 85}, 'seven_day': {'used_percentage': 55}}}, NOW)
+        out = claude_statusline.render({'rate_limits': {'five_hour': {'used_percentage': 85}, 'seven_day': {'used_percentage': 55}}}, NOW)
         self.assertIn(f'{sl.RED}85%', out)
         self.assertIn(f'{sl.YELLOW}55%', out)
-        self.assertNotIn('\033[', sl.render({'rate_limits': {'five_hour': {'used_percentage': 10}}}, NOW))
+        self.assertNotIn('\033[', claude_statusline.render({'rate_limits': {'five_hour': {'used_percentage': 10}}}, NOW))
 
     def test_short_and_past_resets(self):
         self.assertEqual(line({'rate_limits': {
@@ -113,7 +113,7 @@ class Process(unittest.TestCase):
 
     def run_script(self, stdin, cwd=None):
         data = stdin.encode('utf-8') if isinstance(stdin, str) else stdin
-        out = subprocess.run([sys.executable, '-I', '-B', sl.__file__], input=data, capture_output=True,
+        out = subprocess.run([sys.executable, '-I', '-B', claude_statusline.__file__], input=data, capture_output=True,
                              env=dict(os.environ), cwd=cwd, timeout=30)
         return out.returncode, out.stdout.decode('utf-8').strip()
 
@@ -199,16 +199,8 @@ class Process(unittest.TestCase):
         # Under Python's UTF-8 mode stdin never raises; other locales can.
         with mock.patch.object(sl.sys, 'stdin') as stdin, mock.patch('builtins.print') as printed:
             stdin.read.side_effect = UnicodeDecodeError('ascii', b'\xff', 0, 1, 'bad byte')
-            sl.main()
+            sl.run(claude_statusline.render, claude_statusline.save)
         self.assertEqual(printed.call_args.args[0], 'status: bad input')
-
-    def test_missing_tee_still_renders(self):
-        with mock.patch.object(sl, 'TEE', os.path.join(self.tmp.name, 'missing', 'claude_tee.py')), \
-                mock.patch.object(sl.sys, 'stdin') as stdin, mock.patch('builtins.print') as printed:
-            stdin.read.return_value = json.dumps({'rate_limits': {'seven_day': {'used_percentage': 12}}})
-            sl.main()
-        self.assertEqual(plain(printed.call_args.args[0]), '5h ? · 7d 12%')
-        self.assertFalse(os.path.exists(os.path.join(self.state, 'claude.json')))
 
 
 if __name__ == '__main__':

@@ -2,135 +2,110 @@
 
     my-project/src · 5h 34% · 7d 61% ↻3d · ctx 42%
 
-The directory is the project name plus the path below it. Plan usage is percent
-USED. A reset countdown shows only once its window reaches WARN: below that it
-is noise on a narrow screen. Colours: yellow from WARN, red from ALERT. Before
-the server has reported any usage both windows read `usage ?`, never 0%.
-
 Wired as `statusLine` in Claude's settings.json by `ai-usages install-statuslines`,
 run as `python3 -I <this file>`. Claude pipes the session's JSON on stdin;
-`rate_limits` appears only once the server has reported usage. Each redraw also
-saves the usage numbers through claude_tee.py. Saving never breaks the status
-line, and bad input prints a short marker and exits 0.
+`rate_limits` appears only once the server has reported usage.
 
-Standalone on purpose: `python3 -I` leaves this directory off sys.path, so
-claude_tee.py is loaded by its path.
+Each redraw also saves the numeric `rate_limits` fields, and nothing else, to
+<state>/claude.json, but only when at least one window has a numeric
+`used_percentage`: a new session reports none until the server answers, and must not
+erase the last known values. Each window is merged with the saved one, so an idle
+session redrawing older cached numbers cannot replace newer ones, and the file is
+rewritten only when a stored field changes.
+
+The format and the merge rules are in statusline_common.py. Whatever goes wrong, the
+script prints a short marker and exits 0.
 """
 import importlib.util
-import json
-import math
 import os
-import sys
 import time
 
-WARN, ALERT = 50, 80
-CYAN, YELLOW, RED, RESET = '\033[36m', '\033[33m', '\033[31m', '\033[0m'
-TEE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'claude_tee.py')
+if __package__:
+    from . import statusline_common as common
+
+WINDOWS = {'five_hour': '5h', 'seven_day': '7d'}
 
 
-def obj(value):
-    return value if isinstance(value, dict) else {}
+def limits_of(data):
+    limits = common.obj(data.get('rate_limits'))
+    return {name: common.obj(limits.get(name)) for name in WINDOWS}
 
 
-def known(value):
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:  # integer too large to convert to float
-        return False
-
-
-def level(value):
-    """The warning colour, or '' below WARN; the countdown shows exactly when this is set."""
-    if not known(value) or value < WARN:
-        return ''
-    return RED if value >= ALERT else YELLOW
-
-
-def pct(value):
-    if not known(value):
-        return '?'
-    colour = level(value)
-    text = f'{value:.0f}%'
-    return f'{colour}{text}{RESET}' if colour else text
-
-
-def until(resets_at, now):
-    if not known(resets_at):
-        return ''
-    left = int(resets_at - now)
-    if left <= 0:
-        return ' ↻now'
-    if left >= 86400:
-        return f' ↻{left // 86400}d'
-    hours, mins = divmod(left // 60, 60)
-    return f' ↻{hours}h{mins:02d}m' if hours else f' ↻{mins}m'
-
-
-def window(label, limit, now):
-    limit = obj(limit)
-    used = limit.get('used_percentage')
-    reset = until(limit.get('resets_at'), now) if level(used) else ''
-    return f'{label} {pct(used)}{reset}'
-
-
-def where(data):
-    """String ops, not pathlib: importing it would add to this per-redraw script's startup."""
-    workspace = obj(data.get('workspace'))
-    cwd = workspace.get('current_dir') or data.get('cwd')
-    if not isinstance(cwd, str) or not cwd:
+def capture(data, now):
+    """The numeric usage fields to save, or None when the server has reported none."""
+    saved = {name: {key: limit[key] for key in ('used_percentage', 'resets_at') if common.known(limit.get(key))}
+             for name, limit in limits_of(data).items()}
+    if not any('used_percentage' in limit for limit in saved.values()):
         return None
-    project = workspace.get('project_dir')
-    root = project.rstrip('/') if isinstance(project, str) else ''
-    if root and (cwd == root or cwd.startswith(root + '/')):
-        label = os.path.basename(root) + cwd[len(root):]
-    elif cwd == os.path.expanduser('~'):
-        label = '~'
-    else:
-        label = os.path.basename(cwd.rstrip('/')) or cwd
-    return f'{CYAN}{label}{RESET}'
+    return dict(saved, captured_at=now)
 
 
-def render(data, now):
-    limits = obj(data.get('rate_limits'))
-    directory = where(data)
-    parts = [directory] if directory else []
-    windows = {'5h': obj(limits.get('five_hour')), '7d': obj(limits.get('seven_day'))}
-    if any(known(limit.get('used_percentage')) for limit in windows.values()):
-        parts += [window(label, limit, now) for label, limit in windows.items()]
-    else:
-        parts.append('usage ?')
-    context = data.get('context_window')
-    if isinstance(context, dict):
-        parts.append(f'ctx {pct(context.get("used_percentage"))}')
-    return ' · '.join(parts)
+def reading(record, name):
+    """One window of a saved record, or None without a used value."""
+    window = common.obj(common.obj(record).get(name))
+    if not common.known(window.get('used_percentage')):
+        return None
+    captured = window.get('captured_at', record.get('captured_at'))
+    captured = captured if common.known(captured) else None
+    corrected = window.get('reset_captured_at')
+    return {'used': window['used_percentage'],
+            'resets_at': window.get('resets_at') if common.known(window.get('resets_at')) else None,
+            'captured_at': captured,
+            'reset_captured_at': corrected if common.known(corrected) else captured}
 
 
-def save(text, now):
-    """Save the usage numbers through claude_tee.save; any failure is ignored."""
-    try:
-        spec = importlib.util.spec_from_file_location('ai_usages_claude_tee', TEE)
-        tee = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(tee)
-        tee.save(text, now)
-    except Exception:
-        pass
+def stored(kept):
+    """The JSON fields of one window."""
+    fields = {'used_percentage': kept['used'], 'captured_at': kept['captured_at']}
+    if kept['resets_at'] is not None:
+        fields['resets_at'] = kept['resets_at']
+        if kept.get('reset_captured_at') not in (None, kept['captured_at']):
+            fields['reset_captured_at'] = kept['reset_captured_at']
+    return fields
 
 
-def main():
-    try:
-        text = sys.stdin.read()
-    except ValueError:  # undecodable bytes: rendered as bad input below
-        text = ''
-    now = time.time()
-    save(text, now)
-    try:
-        data = json.loads(text)
-    except ValueError:
-        data = None
-    print(render(data, now) if isinstance(data, dict) else 'status: bad input')
+def merge(old, new):
+    """The record to save: each window merged on its own."""
+    windows = {}
+    for name, label in WINDOWS.items():
+        kept = common.merge_saved(reading(old, name), reading(new, name), common.LENGTHS[label])
+        if kept is not None:
+            windows[name] = stored(kept)
+    stamps = [w['captured_at'] for w in windows.values() if w['captured_at'] is not None]
+    return dict(windows, captured_at=max(stamps, default=None))
+
+
+def save(data, now=None):
+    new = capture(data, time.time() if now is None else now)
+    if new is None:
+        return
+
+    def change(old):
+        record = merge(old, new)
+        if isinstance(old, dict) and all(reading(record, name) == reading(old, name) for name in WINDOWS):
+            return None  # a redraw repeating (or lowering) known values
+        return record
+
+    common.update('claude', 'claude.json', change)
+
+
+def render(data, now, windows=None):
+    """The line for what this session reports."""
+    return common.line(data, {WINDOWS[name]: {'used': limit.get('used_percentage'), 'resets_at': limit.get('resets_at')}
+                              for name, limit in limits_of(data).items()}, now)
+
+
+def load_common():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'statusline_common.py')
+    spec = importlib.util.spec_from_file_location('ai_usages_statusline_common', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        common = load_common()
+        common.run(render, save)
+    except Exception:
+        print('status: error')

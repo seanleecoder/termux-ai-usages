@@ -4,7 +4,7 @@
 
 | Tool | Where the numbers come from | Fresh when |
 | --- | --- | --- |
-| Claude Code | `claude -p /usage --no-session-persistence` every 10 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by `claude_tee.py` from the statusLine input | always |
+| Claude Code | `claude -p /usage --no-session-persistence` every 10 minutes (no model turn, no transcript), merged by window with the `rate_limits` saved by the bundled status line | always |
 | Codex | `account/rateLimits/read` via `codex app-server` every 10 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
 | Antigravity | Gemini quota from the agy status line or `agy -p /usage` every 10 minutes (no conversation is saved); the newer wins, apart from the conflicts below | always |
 

@@ -32,6 +32,9 @@
 - Each Claude window now shows the age of its own reading: a change in one
   window, or a redraw of the same percentage, no longer makes the other look
   new. With live polls off, a steady percentage therefore shows an age.
+- The Claude and Antigravity status lines share their format and saving code in
+  `statusline_common.py`, which must stay beside them. An unexpected error in
+  Claude's line now prints `status: error` instead of failing.
 - Corrected Claude reset times are kept, a late `/usage` answer about a finished
   window is ignored, and a percentage that `/usage` prints without its decimals
   no longer counts as a drop.
