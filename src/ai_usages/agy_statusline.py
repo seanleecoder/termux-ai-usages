@@ -96,23 +96,25 @@ def readings(record, now):
     return found
 
 
-def observe(bucket_id, bucket, old, now):
-    """The reading that agy just reported.
+def merge(old, bucket_id, bucket, now, length):
+    """The reading to keep of the saved one (or None) and what agy just reported.
 
     Without an absolute reset the countdown may be an idle session's cached one, which
-    must not look like a new window: the same usage is an unchanged redraw, and other
-    usage gets a new deadline only once the saved one has passed.
+    must not look like a new window: with the same usage it can only supply a missing
+    deadline, and with other usage it counts only once the saved deadline has passed.
     """
-    reset = absolute_reset(bucket.get('reset_time'))
+    reset, replaces = absolute_reset(bucket.get('reset_time')), False
     if reset is None:
-        left = relative_reset(bucket, now)
-        if left is not None and old:
+        reset = relative_reset(bucket, now)
+        if reset is not None and old:
             if old['used'] == used(bucket):
-                return old
-            if old['resets_at'] is not None and old['resets_at'] > now:
-                left = None  # merging keeps the saved deadline
-        reset = left
-    return dict(common.reading(used(bucket), reset, now, now, now), id=bucket_id, fields=kept_fields(bucket))
+                return old if old['resets_at'] is not None else dict(old, resets_at=reset, reset_captured_at=now)
+            if old['resets_at'] is not None:
+                replaces = old['resets_at'] <= now  # a new window, however close the two deadlines are
+                if not replaces:
+                    reset = None  # merging keeps the saved deadline
+    new = dict(common.reading(used(bucket), reset, now, now, now), id=bucket_id, fields=kept_fields(bucket))
+    return new if replaces else common.merge_saved(old, new, length)
 
 
 def save(data, now=None):
@@ -129,8 +131,7 @@ def save(data, now=None):
         old = readings(record, at)
         merged.update(old)
         for label, (bucket_id, bucket) in reported.items():
-            new = observe(bucket_id, bucket, old.get(label), at)
-            merged[label] = common.merge_saved(old.get(label), new, common.LENGTHS[label])
+            merged[label] = merge(old.get(label), bucket_id, bucket, at, common.LENGTHS[label])
         if merged == old:
             return None  # a redraw repeating (or lowering) known values
         return {'captured_at': max(kept['captured_at'] for kept in merged.values()),
@@ -143,7 +144,7 @@ def save(data, now=None):
 def render(data, now, windows=None):
     """The line for the merged windows, or for what this session reports when they are not known."""
     if windows is None:
-        windows = {label: observe(bucket_id, bucket, None, now)
+        windows = {label: merge(None, bucket_id, bucket, now, common.LENGTHS[label])
                    for label, (bucket_id, bucket) in gemini(data.get('quota')).items()}
     return common.line(data, windows, now)
 

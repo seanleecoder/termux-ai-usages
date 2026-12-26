@@ -58,9 +58,10 @@ finished window can show until that hour has passed.
 
 agy may report only the seconds until a reset. An idle session can repeat an old
 countdown, so it starts a new window only when the usage changed and the saved
-reset has passed. A new window with exactly the old percentage is then
-recognised at the next poll or change. Headless runs (`agy -p`) draw no status
-line, so their usage shows on the next poll.
+reset has passed. With unchanged usage it only fills in a missing reset. A new
+window with exactly the old percentage is then recognised at the next poll or
+change. Headless runs (`agy -p`) draw no status line, so their usage shows on
+the next poll.
 
 ## Codex
 

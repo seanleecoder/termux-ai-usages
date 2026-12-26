@@ -116,14 +116,45 @@ class AgyStatuslineTest(unittest.TestCase):
                 ('same', (100, 30, 1000), (200, 30, 5000), (30, 1100, 100)),
                 ('same, saved one over', (100, 30, 1000), (1200, 30, 5000), (30, 1100, 100)),
                 ('lower, saved one over', (100, 30, 1000), (1200, 20, 18000), (20, 19200, 1200)),
+                ('lower, just before the deadline', (100, 90, 900), (999, 10, 1800), (90, 1000, 100)),
+                ('lower, at the deadline', (100, 90, 900), (1000, 10, 1800), (10, 2800, 1000)),
+                ('lower, just after the deadline', (100, 90, 900), (1010, 10, 1800), (10, 2810, 1010)),
                 ('no saved deadline', (100, 30, None), (200, 40, 1000), (40, 1200, 200)),
                 ('no reset', (100, 30, 1000), (200, 40, None), (40, 1100, 200))):
             with self.subTest(name):
                 with suppress(FileNotFoundError):
                     os.unlink(os.path.join(self.tmp.name, 'agy-statusline.json'))
                 for at, used, left in (first, second):
-                    self.draw(at, used, left=left)
+                    shown = self.draw(at, used, left=left)
                 self.assertEqual(self.saved(second[0]), expected)
+                self.assertEqual(round(shown['5h']['used'], 6), expected[0])
+
+    def test_a_short_countdown_replaces_a_passed_absolute_deadline(self):
+        self.draw(RESET - 900, 90, '2026-12-13T07:03:50Z')
+        shown = self.draw(RESET + 10, 55, left=1800)
+        self.assertEqual(self.saved(RESET + 10), (55, RESET + 1810, RESET + 10))
+        self.assertIn('5h \033[33m55%\033[0m ↻30m', agy_statusline.render(agy_payload(), RESET + 10, shown))
+
+    def test_the_first_countdown_of_unchanged_usage_adds_the_deadline_and_keeps_the_age(self):
+        path = os.path.join(self.tmp.name, 'agy-statusline.json')
+        for name, at in (('same time', 100), ('later', 200), ('long idle', 100 + 86400)):
+            with self.subTest(name):
+                with suppress(FileNotFoundError):
+                    os.unlink(path)
+                self.draw(100, 60)
+                without = read(path)
+                for bad in (0, -10, float('nan')):
+                    self.draw(at, 60, left=bad)
+                    self.assertEqual(read(path), without)
+                shown = self.draw(at, 60, left=1800)
+                self.assertIn('5h \033[33m60%\033[0m ↻30m', agy_statusline.render(agy_payload(), at, shown))
+                self.assertEqual(self.saved(at), (60, at + 1800, 100))
+                bucket = read_json(path)['quota']['gemini-5h']
+                self.assertEqual(bucket.get('reset_captured_at'), None if at == 100 else at)
+                original = read(path)
+                for later, left in ((at + 50, 5000), (at + 60, 10), (at + 5000, 5000)):
+                    self.draw(later, 60, left=left)
+                    self.assertEqual(read(path), original)
 
     def test_a_merged_reading_survives_saving(self):
         self.draw(100, 30, left=5000)
