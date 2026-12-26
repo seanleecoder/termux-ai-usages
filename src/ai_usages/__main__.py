@@ -186,8 +186,7 @@ def run_locked(args, state, *, daemon=False):
     signal.signal(signal.SIGHUP, stop)
     refresh = os.path.join(state, 'refresh')
     refresh_command = f"{shutil.which('touch') or 'touch'} {shlex.quote(refresh)}"
-    collector = Collector(state)
-    collector.agy.every = collector.codex.live_every = collector.claude.live_every = args.poll_interval
+    collector = Collector(state, poll_interval=args.poll_interval)
     last, force, last_error = None, True, None
     # No wake lock: the loop pauses while the device sleeps, and the boot-clock
     # deadline below (it counts sleep) makes it update as soon as the device wakes.

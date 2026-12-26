@@ -13,16 +13,17 @@ them.
   your prompts: they are scanned locally for `rate_limits` lines only, and
   nothing else from them is kept or shown. Credential files are never opened.
 - **Writes**, in `~/.local/state/ai-usages/` (directory 0700, JSON files 0600):
-  `claude.json`, `claude-live.json` and `agy-statusline.json` (usage numbers and
-  reset times, for Claude also the high before a drop, for agy every quota
-  bucket's numbers), `agy-live.json` (last successful Gemini poll's capture
-  time, percentages used and reset times for 5h and 7d only, never raw CLI
-  output), `snapshot.json` (what the notification shows), `statuslines.json` (your
+  `claude.json` and `agy-statusline.json` (usage numbers and reset times, for
+  agy every quota bucket's), `claude-live.json`, `codex-live.json` and
+  `agy-live.json` (each tool's last successful poll: window lengths, percentages
+  used, reset and capture times, for Claude also the high before a drop, for
+  Codex also whether it is the main limit; never raw CLI output or account
+  names), `snapshot.json` (what the notification shows), `statuslines.json` (your
   original statusLine settings, to restore them), `run.log` (errors, which can include file
   paths). Under macOS `launchd`, the notifier rotates `run.log` to `run.log.1` at startup or before
   writing the next distinct error if the current log exceeds 1 MiB. The
-  directory also holds lock and PID files, including `agy.lock` for short
-  updates to the two agy files. A notifier supervised by Termux
+  directory also holds lock and PID files, including `claude.lock`, `codex.lock`
+  and `agy.lock` for short updates to each tool's files. A notifier supervised by Termux
   services writes no `run.log`: its errors go to
   `$PREFIX/var/log/sv/ai-usages/`, where the service logger rotates them.
 - **Changes your configuration** through the status line install and

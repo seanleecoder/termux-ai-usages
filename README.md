@@ -110,7 +110,7 @@ override the status lines still show, but save no usage.
 ## Troubleshooting
 
 - `ai-usages status` requests fresh readings and prints each tool's note.
-  The notifier picks up a successful agy poll on its next tick when live
+  The notifier picks up a successful reading on its next tick when live
   reads are enabled and both use the same state directory.
 - A supervised notifier logs its errors to `$PREFIX/var/log/sv/ai-usages/current`,
   the macOS LaunchAgent to `~/.local/state/ai-usages/run.log`.
