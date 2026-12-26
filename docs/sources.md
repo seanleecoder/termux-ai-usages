@@ -8,14 +8,27 @@
 | Codex | `account/rateLimits/read` via `codex app-server` every 10 minutes (no thread or turn), plus the last `rate_limits` event in `~/.codex/sessions/**/rollout-*.jsonl`; the newer wins | always |
 | Antigravity | Gemini quota from the agy status line or `agy -p /usage` every 10 minutes (no conversation is saved); the newer wins, apart from the conflicts below | always |
 
-## Antigravity
+## Live readings
 
-The daemon checks local files on each tick. `ai-usages status` and the daemon
-share successful `agy -p /usage` readings through `agy-live.json`. A successful
-poll takes precedence over status lines saved up to and including its completion.
-The daemon picks up a newer shared poll on its next tick without having to run
-agy again. With `--poll-interval 0` or no agy executable, the daemon only uses
-`agy-statusline.json`, at any age, even on **Refresh**.
+These rules are the same for all three tools:
+
+- The daemon checks local files on each tick and polls a tool once the poll
+  interval has passed since the last attempt ended. If the clock is set back,
+  it polls at once.
+- A reading gets the time its poll ended. It replaces what a session saved
+  before that.
+- The last successful reading is kept in `claude-live.json`, `codex-live.json`
+  or `agy-live.json`, so it survives a restart. `ai-usages status` and the daemon
+  share it: the daemon shows a newer one on its next tick and waits a full
+  interval from it. If you use several accounts for one tool, give each its own
+  `AI_USAGES_STATE`.
+- After a failed poll the last good reading stays, with its age and an error
+  note, or `?` when there is none. The note stays until a poll succeeds, even if
+  a session saves newer usage meanwhile.
+- With `--poll-interval 0`, or without the tool's CLI, only what the tool's own
+  sessions saved counts, at any age, even on **Refresh**.
+
+## Antigravity
 
 An unchanged session redraw keeps the time the quota was first seen. The age
 in the expanded notification can therefore increase between polls even with agy
@@ -55,8 +68,7 @@ until that hour has passed.
 
 **Refresh** bypasses the wait when live reads are enabled. The next wait starts
 from that attempt. Neither a manual nor a scheduled probe counts as session
-activity. A failed poll keeps the last good reading and its age with an error
-note, or shows `?` when no reading is available.
+activity.
 
 A tool whose CLI is missing still shows what it saved earlier (Claude's
 statusLine record, Codex's session logs, agy's status line), without live

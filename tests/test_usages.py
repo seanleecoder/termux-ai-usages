@@ -1,5 +1,6 @@
 import argparse
 import fcntl
+import functools
 import io
 import json
 import os
@@ -126,7 +127,7 @@ class ClaudeTeeTest(TempState):
 
     def test_equal_usage_keeps_its_age_but_corrects_the_reset(self):
         def shown(now):
-            return notify.line(collectors.Claude(self.state, live_every=0, command=['unused']).collect(now), now)
+            return notify.line(collectors.Claude(self.state, every=0, command=['unused']).collect(now), now)
         path = os.path.join(self.state, 'claude.json')
         for name, first, seen, second, expected in (
                 ('expired', NOW + 600, NOW + 900, NOW + 2100, '5h 30% ↻19m'),
@@ -302,7 +303,7 @@ class ClaudeLiveTest(TempState):
             self.assertEqual([w['captured_at'] for w in provider['windows']], expected)
 
     def test_newer_statusline_wins_and_cache(self):
-        live = collectors.Claude(self.state, live_every=180, command=self.fake_claude(USAGE_TEXT))
+        live = collectors.Claude(self.state, every=180, command=self.fake_claude(USAGE_TEXT))
         live.collect(NOW)
         claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 20}}}), NOW + 30)
         provider = live.collect(NOW + 60)  # cached live read is older than the status line
@@ -330,7 +331,7 @@ class ClaudeLiveTest(TempState):
             self.assertEqual(live.collect(NOW)['windows'][0]['used'], 45)
             claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 20}}}), NOW + 5)
             self.assertEqual(live.collect(NOW + 10)['windows'][0]['used'], 45)
-            self.assertEqual(live.collect(NOW + live.live_every)['windows'][0]['used'], 20)
+            self.assertEqual(live.collect(NOW + live.poller.every)['windows'][0]['used'], 20)
 
     def test_partial_live_read_keeps_weekly_age_until_confirmed(self):
         reset = NOW + 86400
@@ -368,6 +369,9 @@ class ClaudeLiveTest(TempState):
     def stored(self, name):
         return read_json(os.path.join(self.state, name))
 
+    def stored_live(self):
+        return {window['label']: window for window in self.stored('claude-live.json')['windows']}
+
     def test_newer_live_drop_beats_older_statusline_and_is_kept_apart(self):
         now = collectors.iso_epoch('2026-12-22T19:52:00Z')
         reset = collectors.iso_epoch('2026-12-24T13:00:00Z')
@@ -380,8 +384,9 @@ class ClaudeLiveTest(TempState):
         self.assertEqual(notify.render([provider], now), ('CC ?/8', 'CC: 5h ? · 7d 8% ↻1d17h'))
         self.assertEqual(set(provider['windows'][1]), {'label', 'used', 'resets_at', 'captured_at'})
         self.assertEqual(self.stored('claude.json'), before)
-        self.assertEqual(self.stored('claude-live.json'), {'7d': {
-            'used': 8, 'resets_at': reset, 'reset_hour': reset, 'captured_at': now, 'dropped_from': 100}})
+        self.assertEqual(self.stored('claude-live.json'), {'captured_at': now, 'windows': [{
+            'label': '7d', 'used': 8, 'resets_at': reset, 'reset_hour': reset, 'captured_at': now,
+            'dropped_from': 100}]})
         self.assertEqual(os.stat(os.path.join(self.state, 'claude-live.json')).st_mode & 0o777, 0o600)
 
     def test_idle_redraws_and_failed_poll_keep_the_live_drop(self):
@@ -395,7 +400,7 @@ class ClaudeLiveTest(TempState):
                 with self.subTest(used=used, resets_at=resets_at):
                     self.save_weekly(used, resets_at, NOW + 30)
                     self.assertEqual(self.weekly(live.collect(NOW + 31)), (8, reset, NOW))
-            provider = live.collect(NOW + live.live_every)
+            provider = live.collect(NOW + live.poller.every)
             self.assertEqual((self.weekly(provider), provider['note']), ((8, reset, NOW), 'live read failed'))
 
     def test_newer_live_read_decides_the_reset(self):
@@ -403,6 +408,8 @@ class ClaudeLiveTest(TempState):
         for used, resets_at, expected in ((8, None, None), (45, None, reset), (8, reset - 7200, reset - 7200)):
             with self.subTest(used=used, resets_at=resets_at):
                 self.save_raw({'used_percentage': 40, 'resets_at': reset, 'captured_at': NOW - 60})
+                if os.path.exists(os.path.join(self.state, 'claude-live.json')):
+                    os.unlink(os.path.join(self.state, 'claude-live.json'))
                 live = collectors.Claude(self.state, command=['fake-claude'])
                 with mock.patch.object(live, 'run', return_value=(
                         [{'label': '7d', 'used': used, 'resets_at': resets_at}], None)):
@@ -459,8 +466,8 @@ class ClaudeLiveTest(TempState):
                     self.assertEqual(live.collect(noon)['windows'][0]['used'], 8)
                     self.assertEqual(live.collect(noon + 4000)['windows'][0]['used'], 1)
                     for step, used in enumerate((20, 100), 1):
-                        redraw(used, evening, noon + 4000 + live.live_every * step)
-                        self.assertEqual(live.collect(noon + 4001 + live.live_every * step)['windows'][0]['used'], used)
+                        redraw(used, evening, noon + 4000 + live.poller.every * step)
+                        self.assertEqual(live.collect(noon + 4001 + live.poller.every * step)['windows'][0]['used'], used)
 
     def test_partial_polls_keep_the_other_window_and_the_old_high(self):
         reset = NOW + 86400
@@ -468,42 +475,47 @@ class ClaudeLiveTest(TempState):
         live = self.polls([('7d', 20, reset)], [('5h', 5, NOW + 9000)], [('7d', 30, reset)], [('7d', 100, reset)])
         for step, expected in enumerate(((20, 100), (20, 100), (30, 100), (100, None))):
             live.collect(NOW + step, force=True)
-            window = self.stored('claude-live.json')['7d']
+            window = self.stored_live()['7d']
             self.assertEqual((window['used'], window.get('dropped_from')), expected)
-        self.assertEqual(self.stored('claude-live.json')['5h']['used'], 5)
+        self.assertEqual(self.stored_live()['5h']['used'], 5)
 
     def test_overlapping_polls_keep_the_newer_read(self):
         reset = NOW + 86400
-        live, status = self.polls(), self.polls([('7d', 9, reset)])
+        clock = [NOW]
+        live, status = self.polls([('7d', 30, reset), ('5h', 5, None)]), self.polls([('7d', 9, reset)])
+        live.poller.clock = lambda: clock[0]
+        publish = live.poller.publish
 
-        def slow(command, now):
-            status.collect(now + 15)  # `ai-usages status` starts later and finishes first
-            return [{'label': '7d', 'used': 30, 'resets_at': reset}, {'label': '5h', 'used': 5, 'resets_at': None}], None
-        with mock.patch.object(live, 'run', side_effect=slow):
+        def delayed(*args):
+            status.collect(NOW + 15)  # `ai-usages status` ends later and saves first
+            clock[0] = NOW + 20
+            publish(*args)
+        with mock.patch.object(live.poller, 'publish', delayed):
             provider = live.collect(NOW)
         self.assertEqual(self.weekly(provider), (9, reset, NOW + 15))
-        self.assertEqual({label: w['used'] for label, w in self.stored('claude-live.json').items()}, {'7d': 9, '5h': 5})
+        self.assertEqual({label: w['used'] for label, w in self.stored_live().items()}, {'7d': 9, '5h': 5})
 
     def test_live_file_is_ignored_when_invalid_or_not_refreshable(self):
         reset, path = NOW + 86400, os.path.join(self.state, 'claude-live.json')
         self.save_raw({'used_percentage': 40, 'resets_at': reset, 'captured_at': NOW - 60})
-        good = {'used': 8, 'resets_at': reset, 'captured_at': NOW - 30}
+        good = {'label': '7d', 'used': 8, 'resets_at': reset, 'captured_at': NOW - 30}
 
-        def shown(record, **options):
+        def shown(window, at=NOW - 30, **options):
             with open(path, 'w') as handle:
-                handle.write(record if isinstance(record, str) else json.dumps(record))
+                json.dump({'captured_at': at, 'windows': [window]}, handle)
             live = collectors.Claude(self.state, **dict({'command': ['fake-claude']}, **options))
             with mock.patch.object(live, 'run', return_value=(None, 'failed')):
                 return self.weekly(live.collect(NOW))[0]
-        self.assertEqual(shown({'7d': good}), 8)
-        for record in ('', '[]', {'7d': 8}, {'7d': dict(good, used='8')}, {'7d': dict(good, captured_at=None)},
-                       {'7d': dict(good, captured_at=NOW + 60)}, '{"7d": {"used": NaN, "captured_at": 1}}'):
-            with self.subTest(record=record):
-                self.assertEqual(shown(record), 40)
-        self.assertEqual(shown({'7d': dict(good, resets_at='x', dropped_from='y')}), 8)
-        self.assertEqual(shown({'7d': good}, live_every=0), 40)
+        self.assertEqual(shown(good), 8)
+        self.assertEqual(shown(dict(good, reset_hour=reset, dropped_from=90)), 8)
+        for change in ({'used': '8'}, {'used': float('nan')}, {'captured_at': None}, {'captured_at': NOW + 60},
+                       {'resets_at': 'x'}, {'dropped_from': 'y'}, {'label': 'account'}, {'account': 1}):
+            with self.subTest(change=change):
+                self.assertEqual(shown(dict(good, **change)), 40)
+        self.assertEqual(shown(good, at=NOW + 60), 40)
+        self.assertEqual(shown(good, every=0), 40)
         with mock.patch.object(collectors, 'tool', return_value=None):
-            self.assertEqual(shown({'7d': good}, command=None), 40)
+            self.assertEqual(shown(good, command=None), 40)
 
     def test_unwritable_live_file_keeps_the_read_in_memory(self):
         reset = NOW + 86400
@@ -511,7 +523,7 @@ class ClaudeLiveTest(TempState):
         live = self.polls([('7d', 8, reset)], None)
         with mock.patch.object(collectors, 'write_json', side_effect=PermissionError):
             live.collect(NOW)
-        self.assertEqual(self.weekly(live.collect(NOW + live.live_every)), (8, reset, NOW))
+        self.assertEqual(self.weekly(live.collect(NOW + live.poller.every)), (8, reset, NOW))
 
     def test_records_with_guard_fields_are_read_and_cleaned(self):
         self.save_raw({'used_percentage': 8, 'resets_at': NOW + 86400, 'captured_at': NOW, 'dropped_from': 100,
@@ -568,16 +580,19 @@ class ClaudeLiveTest(TempState):
 
 
 class ClaudeCollectorTest(TempState):
+    def collect(self, **options):
+        return collectors.Claude(self.state, **dict({'every': 0, 'command': ['unused']}, **options)).collect(NOW)
+
     def test_missing_file_is_unknown_not_zero(self):
-        provider = collectors.claude(self.state)
+        provider = self.collect()
         self.assertEqual(provider['windows'], [])
         self.assertIn('no data', provider['note'])
 
     def test_reads_saved_values(self):
         claude_tee.save(json.dumps({'rate_limits': {'five_hour': {'used_percentage': 34}}}), NOW)
-        provider = collectors.claude(self.state)
+        provider = self.collect()
         self.assertEqual(provider['captured_at'], NOW)
-        self.assertEqual(provider['windows'][0], {'label': '5h', 'used': 34, 'resets_at': None})
+        self.assertEqual(provider['windows'][0], {'label': '5h', 'used': 34, 'resets_at': None, 'captured_at': NOW})
         self.assertEqual(provider['windows'][1]['used'], None)
 
 
@@ -586,7 +601,7 @@ class CodexTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = self.tmp.name
-        self.codex = collectors.Codex(self.home, live_every=0)
+        self.codex = collectors.Codex(self.home, every=0)
 
     def day_dir(self, days_ago=0):
         day = time.localtime(NOW - days_ago * 86400)
@@ -690,7 +705,7 @@ class CodexLiveTest(unittest.TestCase):
 
     def test_newer_log_beats_older_live_read_and_cache(self):
         live = mock.Mock(return_value=(LIVE_RESULT, None))
-        codex = collectors.Codex(self.tmp.name, live=live, live_every=180)
+        codex = collectors.Codex(self.tmp.name, live=live, every=180)
         self.assertEqual(codex.collect(NOW - 120)['windows'][0]['used'], 0)  # live read at NOW - 120
         day = os.path.join(self.tmp.name, 'sessions', time.strftime('%Y/%m/%d', time.localtime(NOW)))
         stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(NOW - 60))
@@ -701,6 +716,22 @@ class CodexLiveTest(unittest.TestCase):
         self.assertEqual(live.call_count, 1)
         codex.collect(NOW + 1, force=True)
         self.assertEqual(live.call_count, 2)
+
+    def test_another_bucket_counts_only_without_the_main_one(self):
+        limits = dict(LIVE_RESULT['rateLimits'], limitId='acct-secret')
+        with tempfile.TemporaryDirectory() as state:
+            for home, used in ((self.tmp.name, 90), (state, 0)):  # with and without a logged main bucket
+                live = mock.Mock(return_value=({'rateLimits': limits}, None))
+                codex = collectors.Codex(home, live=live, state=state)
+                self.assertEqual(codex.collect(NOW, force=True)['windows'][0]['used'], used)
+            saved = read(os.path.join(state, 'codex-live.json'))
+        self.assertIs(json.loads(saved)['preferred'], False)
+        self.assertNotIn('acct-secret', saved)
+
+    def test_an_answer_without_limits_is_an_error(self):
+        live = mock.Mock(return_value=({'rateLimits': {'primary': {}}}, None))
+        provider = collectors.Codex(self.tmp.name, live=live).collect(NOW)
+        self.assertEqual((provider['windows'][0]['used'], provider['note']), (90, 'codex app-server gave no rate limits'))
 
     def test_live_failure_falls_back_to_logs_with_note(self):
         live = mock.Mock(return_value=(None, 'codex app-server gave no rate limits'))
@@ -755,22 +786,21 @@ AGY_OUTPUT = (
 
 class AntigravityTest(unittest.TestCase):
     def test_parses_remaining_into_used(self):
-        (gemini,) = collectors.agy_windows(AGY_OUTPUT)
-        self.assertEqual(gemini['name'], 'AGY')
-        self.assertEqual([(w['label'], w['used']) for w in gemini['windows']], [('5h', 2.0), ('7d', 0.0)])
-        self.assertEqual(gemini['windows'][0]['resets_at'], collectors.iso_epoch('2026-12-06T12:03:50Z'))
+        windows = collectors.agy_windows(AGY_OUTPUT)
+        self.assertEqual([(w['label'], w['used']) for w in windows], [('5h', 2.0), ('7d', 0.0)])
+        self.assertEqual(windows[0]['resets_at'], collectors.iso_epoch('2026-12-06T12:03:50Z'))
         no_reset = collectors.agy_windows('Gemini Models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n')
-        self.assertEqual(no_reset[0]['windows'][0]['resets_at'], None)
+        self.assertEqual(no_reset[0]['resets_at'], None)
         self.assertEqual(collectors.agy_windows('Claude and GPT models\tWeekly Limit Remaining\t90%\t2026-12-13T07:03:50Z\n'), [])
 
     def test_failure_keeps_last_good_and_notes_error(self):
         agy = collectors.Antigravity(every=1, command=['fake-agy'])
         with mock.patch.object(agy, 'run', return_value=(collectors.agy_windows(AGY_OUTPUT), None)):
-            self.assertEqual(agy.collect(NOW)[0]['captured_at'], NOW)
+            self.assertEqual(agy.collect(NOW)['captured_at'], NOW)
         with mock.patch.object(agy, 'run', return_value=(None, 'agy failed: TimeoutExpired')):
-            providers = agy.collect(NOW + 10)
-        self.assertEqual(providers[0]['captured_at'], NOW)
-        self.assertIn('TimeoutExpired', providers[0]['note'])
+            provider = agy.collect(NOW + 10)
+        self.assertEqual(provider['captured_at'], NOW)
+        self.assertIn('TimeoutExpired', provider['note'])
 
     def test_caches_between_calls(self):
         agy = collectors.Antigravity(every=180, command=['fake-agy'])
@@ -783,9 +813,9 @@ class AntigravityTest(unittest.TestCase):
 
     def test_unusable_output(self):
         agy = collectors.Antigravity(command=[sys.executable, '-c', 'print("hello")'])
-        providers = agy.collect(NOW)
-        self.assertEqual(providers[0]['windows'], [])
-        self.assertIn('no usage', providers[0]['note'])
+        provider = agy.collect(NOW)
+        self.assertEqual(provider['windows'], [])
+        self.assertIn('no usage', provider['note'])
 
 
 class AntigravityStatuslineTest(TempState):
@@ -813,7 +843,7 @@ class AntigravityStatuslineTest(TempState):
 
     def test_every_tool_is_polled_every_ten_minutes_by_default(self):
         collector = collectors.Collector(self.state)
-        self.assertEqual([collector.claude.live_every, collector.codex.live_every, collector.agy.every], [600] * 3)
+        self.assertEqual([tool.poller.every for tool in (collector.claude, collector.codex, collector.agy)], [600] * 3)
         with mock.patch.object(cli, 'cmd_run', return_value=0) as run:
             cli.main(['run'])
         self.assertEqual(run.call_args.args[0].poll_interval, 600)
@@ -823,24 +853,24 @@ class AntigravityStatuslineTest(TempState):
         agy.collect(NOW)
         for offset in (60, 120, 170):
             self.write_statusline(NOW + offset)
-            reading, = agy.collect(NOW + offset)
+            reading = agy.collect(NOW + offset)
             self.assertEqual(reading['captured_at'], NOW + offset)
         run.assert_called_once()
-        self.assertEqual(agy.collect(NOW + 180)[0]['captured_at'], NOW + 180)
+        self.assertEqual(agy.collect(NOW + 180)['captured_at'], NOW + 180)
         self.assertEqual(run.call_count, 2)
 
     def test_failures_keep_the_interval_and_age_or_unknown(self):
         agy, run = self.agy()
         run.return_value = None, 'agy failed: TimeoutExpired'
         for offset in (0, 180, 360):
-            provider, = agy.collect(NOW + offset)
+            provider = agy.collect(NOW + offset)
             self.assertIn('AGY ?', notify.headline(provider, NOW + offset))
             self.assertIn('TimeoutExpired', provider['note'])
         self.assertEqual(run.call_count, 3)
         run.return_value = collectors.agy_windows(AGY_OUTPUT), None
         agy.collect(NOW + 400, force=True)
         run.return_value = None, 'agy failed: TimeoutExpired'
-        provider, = agy.collect(NOW + 760)
+        provider = agy.collect(NOW + 760)
         self.assertEqual(run.call_count, 5)
         self.assertEqual(provider['captured_at'], NOW + 400)
         self.assertNotIn('old)', notify.line(provider, NOW + 760))
@@ -858,7 +888,7 @@ class AntigravityStatuslineTest(TempState):
         path = os.path.join(self.state, 'agy-statusline.json')
         self.write_statusline(NOW - 600)
         before = read(path)
-        reading, = agy.collect(NOW)
+        reading = agy.collect(NOW)
         self.assertEqual(reading['windows'][0]['used'], 2)
         self.assertEqual(read(path), before)
         subprocess.run([sys.executable, '-I', '-B', hook], input=payload, text=True, check=True,
@@ -869,7 +899,7 @@ class AntigravityStatuslineTest(TempState):
         agy, run = self.agy()
         agy.collect(NOW - 60)
         self.write_statusline(NOW - 30)
-        (provider,) = agy.collect(NOW)
+        provider = agy.collect(NOW)
         run.assert_called_once()
         self.assertEqual(provider['captured_at'], NOW - 30)
         self.assertEqual([(w['label'], round(w['used']), w['resets_at']) for w in provider['windows']],
@@ -878,13 +908,13 @@ class AntigravityStatuslineTest(TempState):
     def test_stale_statusline_or_force_runs_agy(self):
         self.write_statusline(NOW - 600)
         agy, run = self.agy()
-        self.assertEqual(agy.collect(NOW)[0]['captured_at'], NOW)
+        self.assertEqual(agy.collect(NOW)['captured_at'], NOW)
         self.write_statusline(NOW + 5)
         agy.collect(NOW + 10, force=True)
         self.assertEqual(run.call_count, 2)
-        self.assertEqual(agy.collect(NOW + 20)[0]['captured_at'], NOW + 10)  # the forced run is newer
+        self.assertEqual(agy.collect(NOW + 20)['captured_at'], NOW + 10)  # the forced run is newer
         self.write_statusline(NOW + 30)
-        self.assertEqual(agy.collect(NOW + 40)[0]['captured_at'], NOW + 30)
+        self.assertEqual(agy.collect(NOW + 40)['captured_at'], NOW + 30)
         self.assertEqual(run.call_count, 2)
 
     def test_no_statusline_file_runs_agy(self):
@@ -896,17 +926,17 @@ class AntigravityStatuslineTest(TempState):
         agy, run = self.agy()
         agy.collect(NOW)
         self.write_statusline(NOW + 35)  # saved while Claude and Codex were being read
-        agy.clock = lambda: NOW + 36
-        self.assertEqual(agy.collect(NOW + 30)[0]['captured_at'], NOW + 35)
+        agy.poller.clock = lambda: NOW + 36
+        self.assertEqual(agy.collect(NOW + 30)['captured_at'], NOW + 35)
         run.assert_called_once()
 
     def test_poll_interval_zero_never_runs_agy(self):
         agy, run = self.agy()
-        agy.every = 0
-        self.assertIn('no data yet', agy.collect(NOW, force=True)[0]['note'])
+        agy.poller.every = 0
+        self.assertIn('no data yet', agy.collect(NOW, force=True)['note'])
         self.write_statusline(NOW - 600)
-        self.assertEqual(agy.collect(NOW, force=True)[0]['captured_at'], NOW - 600)
-        self.assertEqual(agy.collect(NOW + 30)[0]['captured_at'], NOW - 600)
+        self.assertEqual(agy.collect(NOW, force=True)['captured_at'], NOW - 600)
+        self.assertEqual(agy.collect(NOW + 30)['captured_at'], NOW - 600)
         run.assert_not_called()
 
 
@@ -934,17 +964,17 @@ class AntigravitySyncTest(TempState):
         agy_statusline.save({'quota': quota}, NOW + at)
 
     def check(self, offset, used, stamp, force=False, client=None):
-        provider, = (client or self.agy).collect(NOW + offset, force=force)
+        provider = (client or self.agy).collect(NOW + offset, force=force)
         self.assertAlmostEqual(provider['windows'][0]['used'], used)
         self.assertEqual(provider['captured_at'], NOW + stamp)
         return provider
 
     def test_overlapping_write_cannot_undo_refresh_even_after_redraw(self):
         clock = [NOW + 5]
-        self.agy.clock = lambda: clock[0]
+        self.agy.poller.clock = lambda: clock[0]
         self.draw(3, 12)  # after tick start, during other providers
 
-        def slow_poll(command):
+        def slow_poll(command, now):
             self.draw(10, 10)
             clock[0] = NOW + 40
             return self.live(30)
@@ -964,7 +994,7 @@ class AntigravitySyncTest(TempState):
         for offset in range(0, 901, 30):
             calls = self.run.call_count
             self.draw(offset, 10, self.RESET if offset % 60 else None)
-            p, = self.agy.collect(NOW + offset, force=not offset)
+            p = self.agy.collect(NOW + offset, force=not offset)
             if calls != self.run.call_count:
                 attempts.append(offset)
             self.assertEqual(p['windows'][0]['used'], 30)
@@ -1001,18 +1031,18 @@ class AntigravitySyncTest(TempState):
                 attempts.append(offset)
         self.assertEqual(attempts, [0, 180, 360, 540, 600, 780])
 
-    def test_failure_rechecks_hook_but_redraw_does_not_clear_error(self):
-        def failed(command):
+    def test_failure_rechecks_hook_but_sessions_do_not_clear_the_error(self):
+        def failed(command, now):
             self.draw(5, 10)
             return None, 'timeout'
         self.run.side_effect = failed
-        self.agy.clock = lambda: NOW + 10
+        self.agy.poller.clock = lambda: NOW + 10
         self.assertEqual(self.check(0, 10, 5, force=True)['note'], 'timeout')
-        self.agy.clock = None
+        self.agy.poller.clock = None
         self.draw(20, 10)
         self.assertEqual(self.check(30, 10, 5)['note'], 'timeout')
         self.draw(40, 20)
-        self.assertIsNone(self.check(60, 20, 40)['note'])
+        self.assertEqual(self.check(60, 20, 40)['note'], 'timeout')
 
     def test_status_poll_is_shared_once_and_moves_the_next_poll(self):
         for offset in (0, 180, 360):
@@ -1021,8 +1051,9 @@ class AntigravitySyncTest(TempState):
         poll.return_value = self.live(20)
         self.check(400, 20, 400, force=True, client=status)
         self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
-        self.assertEqual(set(read_json(self.path)), {'captured_at', '5h', '7d'})
-        self.assertEqual(set(read_json(self.path)['5h']), {'used', 'resets_at'})
+        self.assertEqual(set(read_json(self.path)), {'captured_at', 'windows'})
+        self.assertEqual([set(w) for w in read_json(self.path)['windows']],
+                         [{'label', 'used', 'resets_at', 'captured_at'}] * 2)
         self.check(430, 20, 400)
         self.check(579, 20, 400)
         self.assertEqual(self.run.call_count, 3)
@@ -1030,26 +1061,6 @@ class AntigravitySyncTest(TempState):
         restarted, run = self.client()
         self.check(610, 30, 580, client=restarted)
         run.assert_not_called()
-
-    def test_newer_shared_success_wins_if_older_writer_is_delayed(self):
-        status, poll = self.client()
-        poll.return_value = self.live(22)
-        clock = [NOW]
-        self.agy.clock = lambda: clock[0]
-        publish = self.agy.publish
-
-        def delayed(provider, read_clock):
-            self.assertEqual(provider['captured_at'], NOW)
-            self.check(5, 22, 5, force=True, client=status)
-            clock[0] = NOW + 10
-            return publish(provider, read_clock)
-
-        with mock.patch.object(self.agy, 'publish', side_effect=delayed):
-            self.check(0, 22, 5, force=True)
-        self.assertEqual(read_json(self.path)['5h']['used'], 22)
-        self.agy.clock = None
-        self.check(184, 22, 5)
-        self.run.assert_called_once()
 
     def test_stale_fallback_and_shared_result_do_not_hide_later_failure(self):
         self.draw(-600, 10)
@@ -1076,7 +1087,7 @@ class AntigravitySyncTest(TempState):
         self.run.assert_called_once()
 
     def test_continuous_updates_respect_long_poll_interval(self):
-        self.agy.every = 3600
+        self.agy.poller.every = 3600
         self.check(0, 30, 0, force=True)
         for offset in (60, 1800, 3599):
             self.draw(offset, 30 + offset / 100)
@@ -1089,7 +1100,8 @@ class AntigravitySyncTest(TempState):
     def test_corrupt_and_future_cache_repaired_and_clock_rollback_repolls(self):
         for offset, stamp, value in [(0, NOW - 1, True), (1, NOW + 300, 40)]:
             with open(self.path, 'w') as handle:
-                json.dump({'captured_at': stamp, '5h': {'used': value, 'resets_at': None}}, handle)
+                json.dump({'captured_at': stamp, 'windows': [
+                    {'label': '5h', 'used': value, 'resets_at': None, 'captured_at': stamp}]}, handle)
             agy, run = self.client()
             self.check(offset, 30, offset, client=agy)
             run.assert_called_once()
@@ -1098,23 +1110,218 @@ class AntigravitySyncTest(TempState):
         self.check(-60, 30, -60, client=agy)
         self.assertEqual(run.call_count, 2)
 
-    def test_failed_cache_write_keeps_in_memory_success(self):
-        with mock.patch.object(collectors, 'write_json', side_effect=OSError):
-            self.check(0, 30, 0, force=True)
-        self.check(30, 30, 0)
-        self.assertFalse(os.path.exists(self.path))
-        self.run.assert_called_once()
-
     def test_hook_only_does_not_use_live_cache_or_guard(self):
         self.check(0, 30, 0, force=True)
         self.draw(1, 10)
-        self.agy.every = 0
+        self.agy.poller.every = 0
         self.check(30, 10, 1, force=True)
         self.draw(40, 5)
-        self.agy.every = 180
+        self.agy.poller.every = 180
         with mock.patch.object(self.agy, 'command_line', return_value=None):
             self.check(60, 5, 40, force=True)
         self.run.assert_called_once()
+
+
+def for_every_tool(test):
+    """Run test(self, ident) for each tool, with its own state directory."""
+    @functools.wraps(test)
+    def run(self):
+        for ident in ('claude', 'codex', 'agy'):
+            with self.subTest(tool=ident), tempfile.TemporaryDirectory() as self.state, \
+                    mock.patch.dict(os.environ, {'AI_USAGES_STATE': self.state}):
+                test(self, ident)
+    return run
+
+
+class LivePollTest(unittest.TestCase):
+    """The rules for live readings, which are the same for every tool."""
+
+    RESET = int(NOW) + 3600  # as in codex_line
+
+    def client(self, ident, used=30, **options):
+        """A collector and its poll mock. Polls report `used` percent, or fail while it is None."""
+        def windows(*args):
+            if poll.used is None:
+                return None, 'poll failed'
+            return [{'label': '5h', 'used': float(poll.used), 'resets_at': self.RESET}], None
+
+        def rate_limits():
+            found, error = windows()
+            return found and {'rateLimits': {'primary': {
+                'usedPercent': poll.used, 'windowDurationMins': 300, 'resetsAt': self.RESET}}}, error
+
+        poll = mock.Mock(side_effect=rate_limits if ident == 'codex' else windows, used=used)
+        options['state'] = self.state
+        if ident == 'codex':
+            return collectors.Codex(os.path.join(self.state, 'codex'), live=poll, **options), poll
+        tool = (collectors.Claude if ident == 'claude' else collectors.Antigravity)(command=['fake'], **options)
+        tool.run = poll
+        return tool, poll
+
+    def session(self, ident, used, at):
+        """What the tool's own session saves locally."""
+        if ident == 'claude':
+            claude_tee.save(json.dumps({'rate_limits': {'five_hour': {
+                'used_percentage': used, 'resets_at': self.RESET}}}), at)
+        elif ident == 'agy':
+            reset = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.RESET))
+            agy_statusline.save({'quota': {'gemini-5h': {
+                'remaining_fraction': 1 - used / 100, 'reset_time': reset}}}, at)
+        else:
+            day = os.path.join(self.state, 'codex', 'sessions', time.strftime('%Y/%m/%d', time.localtime(NOW)))
+            os.makedirs(day, exist_ok=True)
+            with open(os.path.join(day, 'rollout-a.jsonl'), 'a') as handle:
+                handle.write(codex_line(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(at)), primary=used))
+
+    def without_cli(self, tool, ident):
+        return mock.patch.object(tool, *(('installed', lambda: False) if ident == 'codex' else
+                                         ('command_line', lambda: None)))
+
+    def check(self, tool, offset, used, stamp, note=None, force=False):
+        provider = tool.collect(NOW + offset, force=force)
+        window = provider['windows'][0]
+        self.assertEqual((window['label'], round(window['used'], 6), window['resets_at'], provider['captured_at'] - NOW,
+                          provider['note']), ('5h', used, self.RESET, stamp, note))
+
+    def path(self, ident):
+        return os.path.join(self.state, f'{ident}-live.json')
+
+    @for_every_tool
+    def test_a_clock_set_back_polls_at_once(self, ident):
+        tool, poll = self.client(ident)
+        self.check(tool, 0, 30, 0)
+        poll.used = 40
+        self.check(tool, -3600, 40, -3600)
+        self.check(tool, -3000, 40, -3000)
+        self.assertEqual(poll.call_count, 3)
+
+    @for_every_tool
+    def test_a_poll_by_status_is_shared_and_moves_the_next_one(self, ident):
+        tool, poll = self.client(ident)
+        self.check(tool, 0, 30, 0)
+        poll.used = None
+        self.check(tool, 60, 30, 0, 'poll failed', force=True)
+        status, _ = self.client(ident, 50)
+        self.check(status, 300, 50, 300, force=True)
+        self.check(tool, 330, 50, 300)
+        self.check(tool, 899, 50, 300)
+        self.assertEqual(poll.call_count, 2)
+        poll.used = 60
+        self.check(tool, 900, 60, 900)
+
+    @for_every_tool
+    def test_a_restart_with_a_failing_poll_keeps_the_last_reading(self, ident):
+        self.check(self.client(ident)[0], 0, 30, 0)
+        self.check(self.client(ident, None)[0], 60, 30, 0, 'poll failed', force=True)
+
+    @for_every_tool
+    def test_a_session_does_not_clear_the_error(self, ident):
+        tool, poll = self.client(ident)
+        self.check(tool, 0, 30, 0)
+        poll.used = None
+        self.check(tool, 600, 30, 0, 'poll failed')
+        self.session(ident, 40, NOW + 610)
+        self.check(tool, 630, 40, 610, 'poll failed')
+        poll.used = 41
+        self.check(tool, 1200, 41, 1200)
+
+    @for_every_tool
+    def test_a_reading_is_stamped_when_the_poll_ends(self, ident):
+        clock = [NOW]
+        tool, poll = self.client(ident, clock=lambda: clock[0])
+        answer = poll.side_effect
+
+        def slow(*args):
+            self.session(ident, 10, NOW + 20)
+            clock[0] = NOW + 40
+            return answer(*args)
+
+        poll.side_effect = slow
+        self.check(tool, 0, 30, 40)
+        clock[0] = NOW + 639
+        self.check(tool, 639, 30, 40)
+        self.assertEqual(poll.call_count, 1)
+        clock[0] = NOW + 640
+        tool.collect(NOW + 640)
+        self.assertEqual(poll.call_count, 2)
+
+    @for_every_tool
+    def test_a_delayed_older_poll_does_not_replace_a_newer_one(self, ident):
+        clock = [NOW]
+        tool, _ = self.client(ident, clock=lambda: clock[0])
+        status, _ = self.client(ident, 22)
+        publish = tool.poller.publish
+
+        def delayed(*args):
+            self.check(status, 5, 22, 5)
+            clock[0] = NOW + 10
+            publish(*args)
+
+        with mock.patch.object(tool.poller, 'publish', delayed):
+            self.check(tool, 0, 22, 5)
+        self.assertEqual([w['used'] for w in read_json(self.path(ident))['windows']], [22])
+
+    @for_every_tool
+    def test_an_unusable_live_file_is_replaced_by_the_next_poll(self, ident):
+        window = {'label': '5h', 'used': 70, 'resets_at': None, 'captured_at': NOW - 60}
+        good = {'captured_at': NOW - 60, 'windows': [window]}
+        records = {'not JSON': '{', 'a list': [], 'before this version': {'captured_at': NOW - 60, '5h': {'used': 70}},
+                   'from the future': dict(good, captured_at=NOW + 60), 'no value': dict(good, windows=[]),
+                   'unknown key': dict(good, account='me'), 'text': dict(good, windows=[dict(window, label='me')]),
+                   'bool': dict(good, windows=[dict(window, used=True)]), 'preferred': dict(good, preferred='me')}
+        for name, record in records.items():
+            with self.subTest(name):
+                with open(self.path(ident), 'w') as handle:
+                    handle.write(record if isinstance(record, str) else json.dumps(record))
+                tool, poll = self.client(ident, None)
+                self.assertEqual((tool.collect(NOW)['windows'], poll.call_count), ([], 1))
+                self.check(self.client(ident)[0], 0, 30, 0)
+                self.assertEqual(read_json(self.path(ident))['captured_at'], NOW)
+
+    @for_every_tool
+    def test_the_live_file_is_private_and_holds_only_usage_numbers(self, ident):
+        self.client(ident)[0].collect(NOW)
+        expected = {'captured_at': NOW, 'windows': [
+            {'label': '5h', 'used': 30, 'resets_at': self.RESET, 'captured_at': NOW}]}
+        if ident == 'codex':
+            expected['preferred'] = True
+        self.assertEqual(read_json(self.path(ident)), expected)
+        self.assertEqual(os.stat(self.path(ident)).st_mode & 0o777, 0o600)
+
+    @for_every_tool
+    def test_a_reading_that_cannot_be_saved_stays_in_memory(self, ident):
+        for name, problem in (('write', mock.patch.object(collectors, 'write_json', side_effect=OSError)),
+                              ('busy lock', mock.patch.object(agy_statusline, 'try_lock', return_value=False))):
+            with self.subTest(name):
+                tool, poll = self.client(ident)
+                with problem:
+                    self.check(tool, 0, 30, 0)
+                    self.check(tool, 30, 30, 0)
+                self.assertEqual((poll.call_count, os.path.exists(self.path(ident))), (1, False))
+
+    @for_every_tool
+    def test_local_data_only_without_live_reads_or_a_cli(self, ident):
+        self.check(self.client(ident, 90)[0], 0, 90, 0)
+        off, unused = self.client(ident, every=0)
+        gone, poll = self.client(ident, None)
+        gone.collect(NOW + 1, force=True)
+        self.assertRegex(off.collect(NOW + 2, force=True)['note'], '^no data yet: run an? .* turn$')
+        with self.without_cli(gone, ident):
+            self.assertIsNone(gone.collect(NOW + 2, force=True))
+            self.session(ident, 20, NOW - 60)
+            for tool in (off, gone):
+                self.check(tool, 3, 20, -60, force=True)
+        self.assertEqual((unused.call_count, poll.call_count), (0, 1))
+
+    @for_every_tool
+    def test_a_poll_that_raises_is_not_repeated_on_every_tick(self, ident):
+        tool, poll = self.client(ident)
+        answer, poll.side_effect = poll.side_effect, RuntimeError
+        with self.assertRaises(RuntimeError):
+            tool.collect(NOW)
+        poll.side_effect = answer
+        self.assertEqual((tool.collect(NOW + 30)['windows'], poll.call_count), ([], 1))
+        self.check(tool, 600, 30, 600)
 
 
 class MissingCliTest(TempState):
@@ -1133,6 +1340,9 @@ class MissingCliTest(TempState):
             return collectors.Collector(self.state, codex_home=self.codex_home).collect(NOW, force=True)
 
     def test_nothing_installed_shows_one_hint(self):
+        self.assertEqual(self.collect(), [])
+        with open(os.path.join(self.state, 'claude.json'), 'w') as handle:
+            handle.write('{}')  # no usable value
         self.assertEqual(self.collect(), [])
         title, content = notify.render([], NOW)
         self.assertEqual(title, 'ai-usages')
@@ -1174,7 +1384,7 @@ class MissingCliTest(TempState):
         provider = collectors.Claude(self.state, command=command).collect(NOW)
         self.assertEqual(provider['windows'], [])
         self.assertIn('no usage', provider['note'])
-        (provider,) = collectors.Antigravity(command=command, state=self.state).collect(NOW)
+        provider = collectors.Antigravity(command=command, state=self.state).collect(NOW)
         self.assertIn('no usage', provider['note'])
 
     def test_codex_and_agy_run_in_the_state_directory(self):
@@ -1232,8 +1442,8 @@ print(f'Gemini Models\tFive Hour Limit Remaining\t{100-used}%\t1970-01-01T00:00:
             self.assertEqual(codex.home, os.path.join(os.getcwd(), 'profile'))
             self.assertEqual(codex.collect(NOW)['windows'][0]['used'], 17)
             explicit = collectors.Codex(home='other', state=self.state)
-            self.assertEqual(explicit.collect(NOW)['windows'][0]['used'], 20)
-            (agy,) = collectors.Antigravity(state=self.state).collect(NOW)
+            self.assertEqual(explicit.collect(NOW, force=True)['windows'][0]['used'], 20)
+            agy = collectors.Antigravity(state=self.state).collect(NOW)
             self.assertEqual(agy['windows'][0]['used'], 17)
 
 
@@ -1370,7 +1580,7 @@ class RunLoopTest(TempState):
                 'remove': patches.enter_context(mock.patch.object(notify, 'remove', side_effect=remove)),
             }
             patches.enter_context(mock.patch.object(notify, 'available', return_value=available))
-            patches.enter_context(mock.patch.object(cli, 'Collector', return_value=collector))
+            mocks['collector'] = patches.enter_context(mock.patch.object(cli, 'Collector', return_value=collector))
             patches.enter_context(mock.patch.object(cli, 'tick', side_effect=tick))
             patches.enter_context(mock.patch.object(cli.time, 'time', side_effect=lambda: clock[0]))
             patches.enter_context(mock.patch.object(cli, 'clock', side_effect=lambda: clock[0]))
@@ -1383,13 +1593,14 @@ class RunLoopTest(TempState):
         agy = {'id': 'agy', 'name': 'AGY', 'captured_at': NOW, 'note': None,
                'windows': [{'label': '7d', 'used': 12.25, 'resets_at': NOW + 5 * 86400}]}
         codex = {'id': 'codex', 'name': 'CX', 'captured_at': None, 'windows': [], 'note': None}
-        collector = collectors.Collector(self.state)
+        collector = collectors.Collector(self.state, poll_interval=73)
         self.enterContext(mock.patch.object(collector.claude, 'collect', return_value=self.PROVIDERS[0]))
         self.enterContext(mock.patch.object(collector.codex, 'collect', return_value=codex))
-        self.enterContext(mock.patch.object(collector.agy, 'collect', return_value=[agy]))
+        self.enterContext(mock.patch.object(collector.agy, 'collect', return_value=agy))
         code, mocks, _ = self.run_loop(1, collector=collector, poll_interval=73)
         self.assertEqual(code, 0)
-        self.assertEqual((collector.claude.live_every, collector.codex.live_every, collector.agy.every), (73, 73, 73))
+        mocks['collector'].assert_called_once_with(self.state, poll_interval=73)
+        self.assertEqual([tool.poller.every for tool in (collector.claude, collector.codex, collector.agy)], [73] * 3)
         mocks['post'].assert_called_once()
         title, content = mocks['post'].call_args.args
         self.assertEqual(title, 'CC 10 · CX ? · AGY 12')

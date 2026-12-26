@@ -11,10 +11,14 @@
   LaunchAgent (stop it with `launchctl bootout`), or `ai-usages run` in a terminal.
 - Grok Build support is removed: `grok` is no longer run and its usage is no longer
   shown.
-- Antigravity live readings are shared between `ai-usages status` and the
-  notifier in `agy-live.json`. Refresh takes precedence over overlapping
-  session writes. Unchanged redraws keep their age. A lower reading for the
-  same window may wait for live confirmation.
+- Live readings now follow the same rules for every tool. `ai-usages status` and
+  the notifier share them in `claude-live.json`, `codex-live.json` and
+  `agy-live.json`, so a poll by one also moves the other's next poll, and a
+  restart or failed polls keep the last reading. If the clock is set back, every
+  tool is polled at once. An error note stays until a poll succeeds.
+- Antigravity: Refresh takes precedence over overlapping session writes.
+  Unchanged redraws keep their age. A lower reading for the same window may wait
+  for live confirmation.
 - Claude, Codex and Antigravity are all polled every 10 minutes by default
   (`--poll-interval 600`, before 180). Antigravity no longer backs off to 30
   minutes: headless `agy -p` runs draw no status line, so their usage could stay
@@ -23,9 +27,8 @@
   Antigravity showed it after one minute. An age that all windows share is shown
   once, at the end of the line.
 - Claude usage that drops before its reset now shows on the next live poll
-  instead of staying at the old high. Live readings are kept in the new
-  `claude-live.json`, so a restart or failed polls do not bring the old high
-  back. While polls fail, growth below the old high is not shown.
+  instead of staying at the old high, and a restart or failed polls do not bring
+  the old high back. While polls fail, growth below the old high is not shown.
 - Each Claude window now shows the age of its own reading: a change in one
   window, or a redraw of the same percentage, no longer makes the other look
   new. With live polls off, a steady percentage therefore shows an age.
