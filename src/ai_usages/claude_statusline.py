@@ -31,60 +31,50 @@ def limits_of(data):
     return {name: common.obj(limits.get(name)) for name in WINDOWS}
 
 
-def capture(data, now):
-    """The numeric usage fields to save, or None when the server has reported none."""
+def capture(data):
+    """The numeric usage fields of the session JSON, or None when the server has reported none."""
     saved = {name: {key: limit[key] for key in ('used_percentage', 'resets_at') if common.known(limit.get(key))}
              for name, limit in limits_of(data).items()}
     if not any('used_percentage' in limit for limit in saved.values()):
         return None
-    return dict(saved, captured_at=now)
+    return saved
 
 
-def reading(record, name):
-    """One window of a saved record, or None without a used value."""
-    window = common.obj(common.obj(record).get(name))
-    if not common.known(window.get('used_percentage')):
-        return None
-    captured = window.get('captured_at', record.get('captured_at'))
-    captured = captured if common.known(captured) else None
-    corrected = window.get('reset_captured_at')
-    return {'used': window['used_percentage'],
-            'resets_at': window.get('resets_at') if common.known(window.get('resets_at')) else None,
-            'captured_at': captured,
-            'reset_captured_at': corrected if common.known(corrected) else captured}
+def readings(record, now):
+    """{label: reading} of a saved record's windows with a used value, without readings from the future."""
+    found = {}
+    for name, label in WINDOWS.items():
+        window = common.obj(common.obj(record).get(name))
+        if common.known(window.get('used_percentage')):
+            captured = window.get('captured_at', record.get('captured_at'))
+            found[label] = common.reading(window['used_percentage'], window.get('resets_at'),
+                                          captured if common.known(captured) else None,
+                                          window.get('reset_captured_at'), now)
+    return {label: reading for label, reading in found.items() if reading}
 
 
-def stored(kept):
-    """The JSON fields of one window."""
-    fields = {'used_percentage': kept['used'], 'captured_at': kept['captured_at']}
-    if kept['resets_at'] is not None:
-        fields['resets_at'] = kept['resets_at']
-        if kept.get('reset_captured_at') not in (None, kept['captured_at']):
-            fields['reset_captured_at'] = kept['reset_captured_at']
-    return fields
-
-
-def merge(old, new):
-    """The record to save: each window merged on its own."""
+def merge(old, new, now):
+    """The record to save after `new` was reported: each window merged on its own."""
+    old, new = readings(old, now), readings(dict(new, captured_at=now), now)
     windows = {}
     for name, label in WINDOWS.items():
-        kept = common.merge_saved(reading(old, name), reading(new, name), common.LENGTHS[label])
+        kept = common.merge_saved(old.get(label), new.get(label), common.LENGTHS[label])
         if kept is not None:
-            windows[name] = stored(kept)
+            windows[name] = dict(common.stored_times(kept), used_percentage=kept['used'])
     stamps = [w['captured_at'] for w in windows.values() if w['captured_at'] is not None]
     return dict(windows, captured_at=max(stamps, default=None))
 
 
 def save(data, now=None):
-    new = capture(data, time.time() if now is None else now)
+    new = capture(data)
     if new is None:
         return
 
     def change(old):
-        record = merge(old, new)
-        if isinstance(old, dict) and all(reading(record, name) == reading(old, name) for name in WINDOWS):
-            return None  # a redraw repeating (or lowering) known values
-        return record
+        at = time.time() if now is None else now  # under the lock, so no other save is later
+        record = merge(old, new, at)
+        # A redraw repeating (or lowering) known values changes nothing.
+        return None if readings(record, at) == readings(old, at) else record
 
     common.update('claude', 'claude.json', change)
 

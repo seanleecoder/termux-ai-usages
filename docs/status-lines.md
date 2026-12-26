@@ -23,13 +23,10 @@ ai-usages uninstall-statuslines
 - **agy:** sets `statusLine` in `~/.gemini/antigravity-cli/settings.json` to
   `agy_statusline.py`, which prints Claude's format from agy's `quota` input:
   `dir · 5h 34% · 7d 61% ↻3d · ctx 42%` (Gemini buckets only, percent used,
-  countdown from 50%). An existing custom command is left alone. Redrawing
-  the same usage keeps its original capture time and countdown. An absolute
-  reset time with a time zone takes precedence over relative seconds; small
-  changes (up to 60 seconds from the original deadline) don't refresh the
-  reading. Without an absolute deadline, the same percentage in a new window
-  can look like a redraw until usage changes or the notifier polls. See
-  [how the notifier combines readings](sources.md#antigravity).
+  countdown from 50%). An existing custom command is left alone. If another
+  session already saved a higher percentage for the same window, the line shows
+  that one. A window that agy does not report shows `?`. See
+  [how readings are combined](sources.md#claude-code-and-antigravity).
 - **Codex** can only show built-in items, so its `[tui] status_line` is set to
   the same order: `project-name, five-hour-limit, weekly-limit, context-used`.
   Codex still uses its own labels. The line must already exist, on one line,

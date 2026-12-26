@@ -13,10 +13,10 @@ them.
   your prompts: they are scanned locally for `rate_limits` lines only, and
   nothing else from them is kept or shown. Credential files are never opened.
 - **Writes**, in `~/.local/state/ai-usages/` (directory 0700, JSON files 0600):
-  `claude.json` and `agy-statusline.json` (usage numbers and reset times, for
-  agy every quota bucket's), `claude-live.json`, `codex-live.json` and
+  `claude.json` and `agy-statusline.json` (usage numbers, reset and capture
+  times, for agy also the names of the Gemini quota buckets), `claude-live.json`, `codex-live.json` and
   `agy-live.json` (each tool's last successful poll: window lengths, percentages
-  used, reset and capture times, for Claude also the high before a drop, for
+  used, reset and capture times, for Claude and agy also the high before a drop, for
   Codex also whether it is the main limit; never raw CLI output or account
   names), `snapshot.json` (what the notification shows), `statuslines.json` (your
   original statusLine settings, to restore them), `run.log` (errors, which can include file

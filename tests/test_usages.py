@@ -142,7 +142,6 @@ class ClaudeSaveTest(TempState):
                     os.unlink(path)
                 claude_statusline.save(self.limits(30, first), NOW)
                 claude_statusline.save(self.limits(30, second), seen)
-                claude_statusline.save(self.limits(30, NOW + 1800), seen - 1)  # older than the correction
                 self.assertIn(expected, shown(seen + 1))
                 self.assertEqual(read_json(path)['five_hour']['captured_at'], NOW)
         os.unlink(path)
@@ -167,12 +166,12 @@ class ClaudeSaveTest(TempState):
         resume = threading.Event()
         real_merge, real_flock = claude_statusline.merge, fcntl.flock
 
-        def merge(old, new):
+        def merge(old, new, now):
             if new['five_hour']:
                 merging.set()
                 if not resume.wait(2):
                     raise TimeoutError('first writer was not released')
-            return real_merge(old, new)
+            return real_merge(old, new, now)
 
         def flock(handle, operation):
             try:
@@ -558,7 +557,7 @@ class ClaudeLiveTest(TempState):
         saved = {'used': used, 'resets_at': None if reset is None else noon + reset, 'captured_at': noon + captured,
                  'reset_captured_at': noon + captured}
         live = dict(collectors.claude_usage_windows('Current session: ' + live, noon)[0], captured_at=noon)
-        kept = collectors.merge_claude_usage(saved, live, noon + later, 180, 5 * 3600)
+        kept = collectors.merge_usage(saved, live, noon + later, 180, 5 * 3600)
         return kept['used'], None if kept['resets_at'] is None else kept['resets_at'] - noon
 
     def test_decimals_missing_from_live_usage_are_not_a_drop(self):
@@ -880,7 +879,7 @@ class AntigravityStatuslineTest(TempState):
             json.dump({'captured_at': captured_at, 'quota': {
                 '3p-5h': {'remaining_fraction': 0.1, 'reset_in_seconds': 50},
                 'gemini-weekly': {'remaining_fraction': 0.75, 'reset_in_seconds': 0},
-                'gemini-5h': {'remaining_fraction': 0.9, 'reset_in_seconds': 600}}}, handle)
+                'gemini-5h': {'remaining_fraction': 0.9, 'reset_in_seconds': 18600}}}, handle)
 
     def agy(self):
         agy = collectors.Antigravity(every=180, state=self.state, command=['fake-agy'])
@@ -959,7 +958,7 @@ class AntigravityStatuslineTest(TempState):
         run.assert_called_once()
         self.assertEqual(provider['captured_at'], NOW - 30)
         self.assertEqual([(w['label'], round(w['used']), w['resets_at']) for w in provider['windows']],
-                         [('5h', 10, NOW - 30 + 600), ('7d', 25, None)])
+                         [('5h', 10, NOW - 30 + 18600), ('7d', 25, collectors.iso_epoch('2026-12-13T07:03:50Z'))])
 
     def test_stale_statusline_or_force_runs_agy(self):
         self.write_statusline(NOW - 600)
@@ -1058,31 +1057,60 @@ class AntigravitySyncTest(TempState):
         self.assertEqual(attempts, [0, 180, 360, 540, 720, 900])
 
     def test_conflicting_sessions_wait_for_a_poll(self):
-        self.draw(-5, 30)
+        start = 3600  # the window has begun: it resets in less than five hours
+        self.draw(start - 5, 30)
         self.run.return_value = self.live(32)
-        self.check(0, 32, 0, force=True)
-        for offset in range(30, 540, 30):
-            self.draw(offset, 30 if offset % 60 else 10, weekly=40)
-            p = self.check(offset, 32, offset // 180 * 180)
-            self.assertEqual(p['windows'][1]['used'], 0)
+        self.check(start, 32, start, force=True)
+        for offset in range(start + 30, start + 540, 30):
+            self.draw(offset, 30 if offset % 60 else 10)
+            self.check(offset, 32, offset // 180 * 180)
         self.run.return_value = self.live(8)
-        self.check(540, 8, 540)
+        polled = start + 540
+        self.check(polled, 8, polled)
         self.assertEqual(self.run.call_count, 4)
-        self.draw(550, 7)  # rounding allowance
-        self.check(560, 7, 550)
-        self.draw(570, 15)
-        self.check(580, 15, 570)
-        self.draw(590, 1, '2026-12-06T17:03:50Z')
-        self.check(600, 1, 590)
+        for step, (used, reset, shown) in enumerate(((7, self.RESET, 8), (15, self.RESET, 8), (32, self.RESET, 8),
+                                                     (33, self.RESET, 33), (1, '2026-12-06T17:03:50Z', 1))):
+            at = polled + 10 + step
+            self.draw(at, used, reset)
+            self.check(at, shown, polled if shown == 8 else at)
+
+    def test_idle_session_cannot_undo_a_drop_even_after_a_restart(self):
+        start = 3600
+        self.draw(start - 60, 60)
+        self.run.return_value = self.live(8)
+        self.check(start, 8, start, force=True)
+        self.assertEqual(read_json(self.path)['windows'][0]['dropped_from'], 60)
+        for step, (used, reset) in enumerate(((60, self.RESET), (60, '2026-12-06T12:04:00Z'), (59, None), (20, None))):
+            self.draw(start + 10 + step, used, reset)
+            self.check(start + 10 + step, 8, start)
+        restarted, run = self.client()
+        self.check(start + 60, 8, start, client=restarted)
+        run.assert_not_called()
+        self.draw(start + 70, 61)
+        self.check(start + 70, 61, start + 70, client=restarted)
+
+    def test_windows_are_merged_and_aged_apart(self):
+        self.check(0, 30, 0, force=True)
+        self.draw(30, 10, weekly=40)  # lower in one window, higher in the other
+        provider = self.agy.collect(NOW + 40)
+        self.assertEqual([(w['label'], round(w['used']), w['captured_at'] - NOW) for w in provider['windows']],
+                         [('5h', 30, 0), ('7d', 40, 30)])
+        self.run.return_value = None, 'timeout'
+        self.assertEqual(notify.line(self.agy.collect(NOW + 910), NOW + 910),
+                         'AGY: 5h 30% ↻4h55m (15m old) · 7d 40% ↻6d [timeout]')
+
+    def test_a_window_without_a_value_is_unknown(self):
+        self.agy.poller.every = 0
+        self.draw(0, 10)
+        self.assertEqual(notify.render([self.agy.collect(NOW)], NOW), ('AGY 10/?', 'AGY: 5h 10% ↻5h10m · 7d ?'))
 
     def test_changing_sessions_do_not_postpone_polls_even_after_failure(self):
         self.run.return_value = None, 'timeout'
         attempts = []
         for offset in range(0, 901, 30):
             before = self.run.call_count
-            used = 30 if offset % 60 else 35
-            self.draw(offset, used)
-            self.check(offset, used, offset, force=offset == 600)
+            self.draw(offset, 30 + offset / 100)
+            self.check(offset, 30 + offset / 100, offset, force=offset == 600)
             if before != self.run.call_count:
                 attempts.append(offset)
         self.assertEqual(attempts, [0, 180, 360, 540, 600, 780])
@@ -1171,10 +1199,10 @@ class AntigravitySyncTest(TempState):
         self.draw(1, 10)
         self.agy.poller.every = 0
         self.check(30, 10, 1, force=True)
-        self.draw(40, 5)
+        self.draw(40, 15)
         self.agy.poller.every = 180
         with mock.patch.object(self.agy, 'command_line', return_value=None):
-            self.check(60, 5, 40, force=True)
+            self.check(60, 15, 40, force=True)
         self.run.assert_called_once()
 
 
@@ -1358,7 +1386,8 @@ class LivePollTest(unittest.TestCase):
             records = {}
         if ident != 'claude':
             main = {'preferred': True} if ident == 'codex' else {}
-            records.update({key: dict(main, windows=[dict(short, **{key: 1})]) for key in ('dropped_from', 'reset_hour')})
+            records.update({key: dict(main, windows=[dict(short, **{key: 1})])
+                            for key in ('dropped_from', 'reset_hour') if (ident, key) != ('agy', 'dropped_from')})
 
         def save(record):
             with open(self.path(ident), 'w') as handle:
@@ -1409,6 +1438,17 @@ class LivePollTest(unittest.TestCase):
             for tool in (off, gone):
                 self.check(tool, 3, 20, -60, force=True)
         self.assertEqual((unused.call_count, poll.call_count), (0, 1))
+
+    def test_a_saved_reading_from_the_future_is_ignored_and_replaced(self):
+        for ident, name in (('claude', 'claude.json'), ('agy', 'agy-statusline.json')):
+            with self.subTest(tool=ident), tempfile.TemporaryDirectory() as self.state, \
+                    mock.patch.dict(os.environ, {'AI_USAGES_STATE': self.state}):
+                tool, _ = self.client(ident, every=0)
+                self.session(ident, 80, NOW + 600)
+                self.assertEqual(tool.collect(NOW)['windows'], [])  # the clock was set back
+                self.session(ident, 20, NOW)
+                self.check(tool, 1, 20, 0)
+                self.assertNotIn(str(NOW + 600), read(os.path.join(self.state, name)))
 
     @for_every_tool
     def test_a_poll_that_raises_is_not_repeated_on_every_tick(self, ident):

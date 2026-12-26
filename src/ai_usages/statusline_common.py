@@ -125,7 +125,27 @@ def run(render, save):
     print(render(data, time.time(), windows))
 
 
-# Merge rules ---------------------------------------------------------------
+# Readings and merge rules ---------------------------------------------------
+
+def reading(used, resets_at, captured_at, reset_captured_at, now):
+    """A saved window's reading, or None when it is from the future: the clock was set back since."""
+    if captured_at is not None and captured_at > now:
+        return None
+    if not known(reset_captured_at) or reset_captured_at > now:
+        reset_captured_at = captured_at
+    return {'used': used, 'resets_at': resets_at if known(resets_at) else None,
+            'captured_at': captured_at, 'reset_captured_at': reset_captured_at}
+
+
+def stored_times(kept):
+    """The JSON fields for the times of one reading."""
+    fields = {'captured_at': kept['captured_at']}
+    if kept['resets_at'] is not None:
+        fields['resets_at'] = kept['resets_at']
+        if kept['reset_captured_at'] not in (None, kept['captured_at']):
+            fields['reset_captured_at'] = kept['reset_captured_at']
+    return fields
+
 
 def merge_window(a, b):
     """The reading to keep of two readings of the same window (either may be None).

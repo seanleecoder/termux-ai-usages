@@ -28,6 +28,9 @@ def read(path):
 STATUSLINE = os.environ.get('AI_USAGES_CLAUDE_STATUSLINE') or claude_statusline.__file__
 
 
+RESET = 1797145430  # 2026-12-13T07:03:50Z
+
+
 def agy_payload(**quota):
     return {'cwd': '/p/ai-usages', 'workspace': {'current_dir': '/p/ai-usages', 'project_dir': '/p/ai-usages'},
             'email': 'someone@example.com', 'conversation_id': 'abc',
@@ -85,12 +88,84 @@ class AgyStatuslineTest(unittest.TestCase):
 
     def test_saves_only_quota_numbers(self):
         self.run_script(agy_payload(**{'gemini-weekly': {'remaining_fraction': 0.5, 'reset_time': '2026-12-13T07:03:50Z',
-                                                         'note': 'drop me'}}))
+                                                         'note': 'drop me'},
+                                       'claude-5h': {'remaining_fraction': 0.1}}))
         text = read(os.path.join(self.tmp.name, 'agy-statusline.json'))
         self.assertNotIn('example.com', text)
         self.assertNotIn('drop me', text)
-        self.assertEqual(json.loads(text)['quota'], {'gemini-weekly': {'remaining_fraction': 0.5,
-                                                                       'reset_time': '2026-12-13T07:03:50Z'}})
+        saved = json.loads(text)
+        self.assertEqual(saved, {'captured_at': saved['captured_at'], 'quota': {'gemini-weekly': {
+            'remaining_fraction': 0.5, 'reset_time': '2026-12-13T07:03:50Z', 'captured_at': saved['captured_at'],
+            'resets_at': RESET}}})
+
+    def draw(self, now, used, reset=None, left=None, bucket='gemini-5h', **more):
+        """Save one session's reading; returns the windows it shows."""
+        quota = {bucket: {'remaining_fraction': 1 - used / 100, 'reset_time': reset, 'reset_in_seconds': left}}
+        return agy_statusline.save(agy_payload(**quota, **more), now)
+
+    def saved(self, now, label='5h'):
+        """The saved (used, reset, capture) of a window."""
+        record = read_json(os.path.join(self.tmp.name, 'agy-statusline.json'))
+        kept = agy_statusline.readings(record, now)[label]
+        return round(kept['used'], 6), kept['resets_at'], kept['captured_at']
+
+    def test_a_countdown_alone_starts_a_new_window_only_after_the_saved_deadline(self):
+        for name, first, second, expected in (
+                ('cached, lower', (100, 30, 1000), (200, 20, 1000), (30, 1100, 100)),
+                ('higher', (100, 30, 1000), (200, 40, 5000), (40, 1100, 200)),
+                ('same', (100, 30, 1000), (200, 30, 5000), (30, 1100, 100)),
+                ('same, saved one over', (100, 30, 1000), (1200, 30, 5000), (30, 1100, 100)),
+                ('lower, saved one over', (100, 30, 1000), (1200, 20, 18000), (20, 19200, 1200)),
+                ('no saved deadline', (100, 30, None), (200, 40, 1000), (40, 1200, 200)),
+                ('no reset', (100, 30, 1000), (200, 40, None), (40, 1100, 200))):
+            with self.subTest(name):
+                with suppress(FileNotFoundError):
+                    os.unlink(os.path.join(self.tmp.name, 'agy-statusline.json'))
+                for at, used, left in (first, second):
+                    self.draw(at, used, left=left)
+                self.assertEqual(self.saved(second[0]), expected)
+
+    def test_a_merged_reading_survives_saving(self):
+        self.draw(100, 30, left=5000)
+        self.draw(200, 40, left=4000)  # keeps the deadline from the first reading
+        self.draw(300, 40, left=9000)
+        self.draw(400, 50)
+        self.assertEqual(self.saved(400), (50, 5100, 400))
+        self.draw(500, 50, '1970-01-01T01:30:00Z')
+        self.assertEqual(self.saved(500), (50, 5100, 400))  # agy's placeholder is no reset
+        self.draw(600, 20, left=4500)
+        self.assertEqual(self.saved(600), (50, 5100, 400))
+
+    def test_windows_are_saved_apart_and_only_reported_ones_are_shown(self):
+        weekly = {'gemini-weekly': {'remaining_fraction': 0.4, 'reset_time': '2026-12-13T07:03:50Z'}}
+        self.draw(RESET - 9000, 30, left=6000, **weekly)
+        shown = self.draw(RESET - 8000, 20, left=6000)
+        self.assertEqual({label: round(window['used']) for label, window in shown.items()}, {'5h': 30})
+        self.assertIn('5h 30% · 7d ?', agy_statusline.render(agy_payload(), RESET - 8000, shown))
+        weekly['gemini-weekly']['remaining_fraction'] = 0.3
+        self.draw(RESET - 7000, 10, left=6000, **weekly)
+        self.assertEqual(self.saved(RESET, '5h'), (30, RESET - 3000, RESET - 9000))
+        self.assertEqual(self.saved(RESET, '7d'), (70, RESET, RESET - 7000))
+        self.draw(RESET - 6000, 35, bucket='gemini-pro-5h')
+        quota = read_json(os.path.join(self.tmp.name, 'agy-statusline.json'))['quota']
+        self.assertEqual(sorted(quota), ['gemini-pro-5h', 'gemini-weekly'])
+
+    def test_reads_what_0_4_0_saved(self):
+        path = os.path.join(self.tmp.name, 'agy-statusline.json')
+        with open(path, 'w') as handle:
+            json.dump({'captured_at': RESET - 9000, 'quota': {
+                'gemini-5h': {'remaining_fraction': 0.7, 'reset_in_seconds': 6000},
+                'gemini-weekly': {'remaining_fraction': 0.4, 'reset_in_seconds': 50, 'reset_time': '2026-12-13T07:03:50Z'},
+                'claude-5h': {'remaining_fraction': 0.1}}}, handle)
+        before = read(path)
+        self.assertEqual(self.saved(RESET - 8000), (30, RESET - 3000, RESET - 9000))
+        self.assertEqual(self.saved(RESET - 8000, '7d'), (60, RESET, RESET - 9000))
+        self.draw(RESET - 8000, 20, left=6000)
+        self.assertEqual(read(path), before)
+        self.draw(RESET - 8000, 40, left=6000)
+        self.assertEqual(self.saved(RESET - 8000), (40, RESET - 3000, RESET - 8000))
+        self.assertEqual(self.saved(RESET - 8000, '7d'), (60, RESET, RESET - 9000))
+        self.assertNotIn('claude', read(path))
 
     def test_redraws_keep_original_stamp_and_reset(self):
         path = os.path.join(self.tmp.name, 'agy-statusline.json')
@@ -98,18 +173,21 @@ class AgyStatuslineTest(unittest.TestCase):
         payload = agy_payload(**{'gemini-5h': bucket})
         agy_statusline.save(payload, 100)
         original = read(path)
-        for reset in ('2030-01-01T00:00:01Z', '2030-01-01T00:01:00Z', None):
+        for reset in ('2030-01-01T00:00:00Z', None):
             bucket.update(reset_time=reset, reset_in_seconds=50)
             payload['quota']['other'] = {'remaining_fraction': 0.3}
             agy_statusline.save(payload, 150)
             self.assertEqual(read(path), original)
-        bucket['reset_time'] = '2030-01-01T00:01:01Z'  # tolerance doesn't slide
+        bucket['reset_time'] = '2030-01-01T00:59:00Z'  # a correction, not a new reading
+        agy_statusline.save(payload, 155)
+        self.assertEqual(self.saved(155), (75, 1893459540, 100))
+        bucket['reset_time'] = '2030-01-01T02:00:00Z'  # a new window
         agy_statusline.save(payload, 160)
         self.assertEqual(read_json(path)['captured_at'], 160)
         for bad in ({'other': {}}, {'gemini-5h': {'remaining_fraction': float('nan')}}):
             agy_statusline.save(agy_payload(**bad), 170)
             self.assertEqual(read_json(path)['captured_at'], 160)
-        bucket['remaining_fraction'] = 0.9
+        bucket['remaining_fraction'] = 0.1
         agy_statusline.save(payload, 180)
         self.assertEqual(read_json(path)['captured_at'], 180)
         agy_statusline.save(payload, 100)  # repair a now-future capture
