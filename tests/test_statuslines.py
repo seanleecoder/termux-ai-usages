@@ -119,64 +119,55 @@ class AgyStatuslineTest(unittest.TestCase):
         kept = agy_statusline.readings(record, now)[label]
         return round(kept['used'], 6), kept['resets_at'], kept['captured_at']
 
-    def test_a_countdown_alone_starts_a_new_window_only_after_the_saved_deadline(self):
-        for name, first, second, expected in (
-                ('cached, lower', (100, 30, 1000), (200, 20, 1000), (30, 1100, 100)),
-                ('higher', (100, 30, 1000), (200, 40, 5000), (40, 1100, 200)),
-                ('same', (100, 30, 1000), (200, 30, 5000), (30, 1100, 100)),
-                ('same, saved one over', (100, 30, 1000), (1200, 30, 5000), (30, 1100, 100)),
-                ('lower, saved one over', (100, 30, 1000), (1200, 20, 18000), (20, 19200, 1200)),
-                ('lower, just before the deadline', (100, 90, 900), (999, 10, 1800), (90, 1000, 100)),
-                ('lower, at the deadline', (100, 90, 900), (1000, 10, 1800), (10, 2800, 1000)),
-                ('lower, just after the deadline', (100, 90, 900), (1010, 10, 1800), (10, 2810, 1010)),
-                ('no saved deadline', (100, 30, None), (200, 40, 1000), (40, 1200, 200)),
-                ('no reset', (100, 30, 1000), (200, 40, None), (40, 1100, 200))):
-            with self.subTest(name):
-                with suppress(FileNotFoundError):
-                    os.unlink(os.path.join(self.tmp.name, 'agy-statusline.json'))
-                for at, used, left in (first, second):
-                    self.draw(at, used, left=left)
-                self.assertEqual(self.saved(second[0]), expected)
-
-    def test_a_short_countdown_replaces_a_passed_absolute_deadline(self):
-        self.draw(RESET - 900, 90, '2026-12-13T07:03:50Z')
-        self.assertIn('5h \033[33m55%\033[0m ↻30m', self.draw(RESET + 10, 55, left=1800))
-        self.assertEqual(self.saved(RESET + 10), (55, RESET + 1810, RESET + 10))
-
-    def test_the_first_countdown_of_unchanged_usage_adds_the_deadline_and_keeps_the_age(self):
+    def test_a_countdown_alone_is_never_saved_as_a_deadline(self):
         path = os.path.join(self.tmp.name, 'agy-statusline.json')
-        for name, at in (('same time', 100), ('later', 200), ('long idle', 100 + 86400)):
+        for name, (at, used, left), expected in (
+                ('same', (-8000, 60, 7000), (60, RESET, -9000)),
+                ('same, saved one over', (10, 60, 14000), (60, RESET, -9000)),
+                ('higher', (-8000, 70, 8000), (70, RESET, -8000)),
+                ('higher, cached a while ago', (-8000, 70, 17000), (70, RESET, -8000)),
+                ('higher, from an earlier window', (-8000, 90, 600), (60, RESET, -9000)),
+                ('lower', (-8000, 50, 8000), (60, RESET, -9000)),
+                ('lower, just before the deadline', (-1, 10, 1800), (60, RESET, -9000)),
+                ('lower, at the deadline', (0, 10, 1800), (10, None, 0)),
+                ('lower, after the deadline', (10, 10, 1800), (10, None, 10)),
+                ('unusable countdown', (10, 10, -5), (10, None, 10))):
             with self.subTest(name):
                 with suppress(FileNotFoundError):
                     os.unlink(path)
-                self.draw(100, 60)
-                without = read(path)
-                for bad in (0, -10, float('nan')):
-                    self.draw(at, 60, left=bad)
-                    self.assertEqual(read(path), without)
-                self.assertIn('5h \033[33m60%\033[0m ↻30m', self.draw(at, 60, left=1800))
-                self.assertEqual(self.saved(at), (60, at + 1800, 100))
-                bucket = read_json(path)['quota']['gemini-5h']
-                self.assertEqual(bucket.get('reset_captured_at'), None if at == 100 else at)
-                original = read(path)
-                for later, left in ((at + 50, 5000), (at + 60, 10), (at + 5000, 5000)):
-                    self.draw(later, 60, left=left)
-                    self.assertEqual(read(path), original)
+                self.draw(RESET - 9000, 60, '2026-12-13T07:03:50Z')
+                self.draw(RESET + at, used, left=left)
+                self.assertEqual(self.saved(RESET + at), expected[:2] + (RESET + expected[2],))
+                # Whatever an idle session drew, the next window's true value counts.
+                self.draw(RESET + 60, 5, '2026-12-13T12:03:50Z')
+                self.assertEqual(self.saved(RESET + 60), (5, RESET + 18000, RESET + 60))
+
+    def test_a_countdown_never_blocks_a_later_reading(self):
+        self.draw(RESET - 900, 90, '2026-12-13T07:03:50Z')
+        self.assertIn('5h \033[33m60%\033[0m ↻3h53m', self.draw(RESET + 200, 60, left=14000))  # cached by an idle session
+        self.draw(RESET + 260, 5, left=17940)
+        self.assertEqual(self.saved(RESET + 260), (5, None, RESET + 260))
+
+    def test_a_countdown_of_unchanged_usage_shows_but_keeps_the_saved_reading(self):
+        path = os.path.join(self.tmp.name, 'agy-statusline.json')
+        self.draw(100, 60)
+        original = read(path)
+        for at, left in ((100, 1800), (200, 1800), (100 + 86400, 1800)):
+            self.assertIn('5h \033[33m60%\033[0m ↻30m', self.draw(at, 60, left=left))
+            self.assertEqual(read(path), original)
 
     def test_a_merged_reading_survives_saving(self):
-        self.draw(100, 30, left=5000)
-        self.draw(200, 40, left=4000)  # keeps the deadline from the first reading
-        self.draw(300, 40, left=9000)
-        self.draw(400, 50)
-        self.assertEqual(self.saved(400), (50, 5100, 400))
-        self.draw(500, 50, '1970-01-01T01:30:00Z')
-        self.assertEqual(self.saved(500), (50, 5100, 400))  # agy's placeholder is no reset
-        self.draw(600, 20, left=4500)
-        self.assertEqual(self.saved(600), (50, 5100, 400))
+        self.draw(RESET - 9000, 30, '2026-12-13T07:03:50Z')
+        self.draw(RESET - 8000, 40, left=9000)  # keeps the deadline from the first reading
+        self.draw(RESET - 7000, 50)
+        self.assertEqual(self.saved(RESET), (50, RESET, RESET - 7000))
+        self.draw(RESET - 6000, 50, '1970-01-01T01:30:00Z')  # agy's placeholder is no reset
+        self.draw(RESET - 5000, 20, left=5000)
+        self.assertEqual(self.saved(RESET), (50, RESET, RESET - 7000))
 
     def test_windows_are_saved_apart_and_the_line_shows_the_reported_ones(self):
         weekly = {'gemini-weekly': {'remaining_fraction': 0.4, 'reset_time': '2026-12-13T07:03:50Z'}}
-        self.draw(RESET - 9000, 30, left=6000, **weekly)
+        self.draw(RESET - 9000, 30, '2026-12-13T06:13:50Z', **weekly)
         self.assertIn('5h 20% · 7d ?', self.draw(RESET - 8000, 20, left=6000))
         weekly['gemini-weekly']['remaining_fraction'] = 0.3
         self.draw(RESET - 7000, 10, left=6000, **weekly)

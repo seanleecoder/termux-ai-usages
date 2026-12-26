@@ -99,22 +99,17 @@ def readings(record, now):
 def merge(old, bucket_id, bucket, now, length):
     """The reading to keep of the saved one (or None) and what agy just reported.
 
-    Without an absolute reset the countdown may be an idle session's cached one, which
-    must not look like a new window: with the same usage it can only supply a missing
-    deadline, and with other usage it counts only once the saved deadline has passed.
+    Without an absolute reset the countdown may be an idle session's cached one: its window
+    ends by then at the latest. So the countdown is never saved as a deadline, the same usage
+    is an unchanged redraw, and one that ends too early is from an earlier window.
     """
-    reset, replaces = absolute_reset(bucket.get('reset_time')), False
-    if reset is None:
-        reset = relative_reset(bucket, now)
-        if reset is not None and old:
-            if old['used'] == used(bucket):
-                return old if old['resets_at'] is not None else dict(old, resets_at=reset, reset_captured_at=now)
-            if old['resets_at'] is not None:
-                replaces = old['resets_at'] <= now  # a new window, however close the two deadlines are
-                if not replaces:
-                    reset = None  # merging keeps the saved deadline
+    reset = absolute_reset(bucket.get('reset_time'))
+    latest = relative_reset(bucket, now) if reset is None else None
+    if old and latest is not None and (old['used'] == used(bucket)
+                                       or (old['resets_at'] or 0) - latest > common.SAME_WINDOW):
+        return old
     new = dict(common.reading(used(bucket), reset, now, now, now), id=bucket_id, fields=kept_fields(bucket))
-    return new if replaces else common.merge_saved(old, new, length)
+    return common.merge_saved(old, new, length)
 
 
 def save(data, now=None):

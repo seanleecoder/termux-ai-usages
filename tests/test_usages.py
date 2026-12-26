@@ -160,6 +160,26 @@ class ClaudeSaveTest(TempState):
         self.assertEqual(merge(r(16, NOW + 600, NOW + 9), r(10, NOW + 1800, NOW + 60))['used'], 16)  # one window
         self.assertEqual(merge(r(90, NOW + 600, NOW + 60), r(1, NOW + 600 + 5 * 3600, NOW))['used'], 1)  # newer window
 
+    def test_close_resets_are_two_windows_once_the_first_has_passed(self):
+        def reading(used, reset, at, **more):
+            return dict({'label': '5h', 'used': used, 'resets_at': reset, 'captured_at': at, 'reset_captured_at': at}, **more)
+
+        old, new = reading(90, 1000, 500), reading(10, 2800, 1010)
+        saved = statusline_common.merge_saved
+        merged = functools.partial(collectors.merge_usage, now=1030, live_every=600, length=5 * 3600)
+        for name, kept, expected in (
+                ('new window', saved(old, new, 5 * 3600), 10),
+                ('idle redraw of the finished one', saved(new, reading(90, 1000, 1020), 5 * 3600), 10),
+                ('a corrected reset', saved(old, reading(10, 2800, 990), 5 * 3600), 90),
+                ('a minute apart', saved(old, reading(10, 1060, 1010), 5 * 3600), 90),
+                ('both over', saved(old, reading(10, 2800, 3000), 5 * 3600), 90),
+                ('polled before', merged(new, old), 10),
+                ('polled before, after a drop', merged(new, dict(old, used=8, dropped_from=60)), 10),
+                ('late poll of the finished one', merged(new, reading(95, 1000, 1020)), 10),
+                ('polled after', merged(old, new), 10)):
+            with self.subTest(name):
+                self.assertEqual(kept['used'], expected)
+
     def test_concurrent_saves_merge_both_windows(self):
         merging = threading.Event()
         contended = threading.Event()
@@ -1116,7 +1136,7 @@ class AntigravitySyncTest(TempState):
                 os.unlink(os.path.join(self.state, 'agy-statusline.json'))
                 self.draw(end + 10, 20, None)
                 provider = self.check(end + 15, 20, end + 10, client=agy)
-                self.assertEqual(provider['windows'][0]['resets_at'], NOW + end + 610)
+                self.assertIsNone(provider['windows'][0]['resets_at'])  # a countdown alone may be a cached one
                 run.assert_called_once()
 
     def test_windows_are_merged_and_aged_apart(self):
@@ -1128,6 +1148,18 @@ class AntigravitySyncTest(TempState):
         self.run.return_value = None, 'timeout'
         self.assertEqual(notify.line(self.agy.collect(NOW + 910), NOW + 910),
                          'AGY: 5h 30% ↻4h55m (15m old) · 7d 40% ↻6d [timeout]')
+
+    def test_a_finished_window_that_a_later_poll_leaves_out_is_unknown(self):
+        end = int(collectors.iso_epoch(self.RESET) - NOW)
+        self.draw(end - 120, 60)
+        self.check(end - 100, 30, end - 100, force=True)
+        windows, error = self.live(30)
+        self.run.return_value = [window for window in windows if window['label'] == '7d'], error
+        for at, expected in ((end - 50, '5h 30% ↻0m'), (end + 5, '5h ?')):
+            text = notify.line(self.agy.collect(NOW + at, force=True), NOW + at)
+            self.assertIn(expected + ' · 7d', text)
+        self.draw(end + 20, 4, '2026-12-06T17:03:50Z')  # a new session reading counts again
+        self.assertIn('5h 4% ', notify.line(self.agy.collect(NOW + end + 30), NOW + end + 30))
 
     def test_a_window_without_a_value_is_unknown(self):
         self.agy.poller.every = 0

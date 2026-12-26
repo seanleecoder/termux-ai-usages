@@ -39,10 +39,12 @@ rules therefore apply to each window of both tools:
   the status line saved, also after a restart.
 - A later status line reading of the same window counts only when it is higher
   than the live one, and after a drop only above the old high. A new window
-  always counts: also one that resets soon, once the live reading's reset has
-  passed.
-- The shown value can therefore be too high after a drop until the next poll
-  or **Refresh**. While polls fail, growth below the old high is not shown: the
+  always counts.
+- Two reset times up to an hour apart mean the same window, since `/usage` can
+  be imprecise. But if one had already passed and the other had not, they are
+  two windows, unless they are at most a minute apart.
+- The notifier can therefore show too much after a drop until the next poll or
+  **Refresh**. The status lines show what their own session reports. While polls fail, growth below the old high is not shown: the
   last live value stays, with its age and the error note. With
   `--poll-interval 0`, or without the CLI, a drop cannot be detected and the old
   high stays.
@@ -51,18 +53,22 @@ rules therefore apply to each window of both tools:
   it look new. With live reads off or failing a steady percentage shows an age.
 - If a poll prints a whole number less than one point below a saved reading
   with decimals, the two count as equal, which can hide a real drop of that size.
-- A window without a value shows `?`. A saved reading from the future, after the
+- A window without a value shows `?`. So does one whose reset has passed when a
+  later poll leaves it out. Until its reset it keeps its last value and age. A
+  saved reading from the future, after the
   clock was set back, is ignored.
 
 If Claude's `/usage` gives only the hour of a reset, a late answer about a
 finished window can show until that hour has passed.
 
 agy may report only the seconds until a reset. An idle session can repeat an old
-countdown, so it starts a new window only when the usage changed and the saved
-reset has passed. With unchanged usage it only fills in a missing reset. A new
-window with exactly the old percentage is then recognised at the next poll or
-change. Headless runs (`agy -p`) draw no status line, so their usage shows on
-the next poll.
+countdown, so only agy's own line shows it, and it is never saved as a reset
+time. A countdown that ends more than an hour before the saved reset is from an
+earlier window and does not count. After the saved reset, other usage counts, and
+the reset time follows with the next poll. Until then the notifier can show an
+idle session's old number. A new window with exactly the old percentage is
+recognised at the next poll or change. Headless runs (`agy -p`) draw no status
+line, so their usage shows on the next poll.
 
 ## Codex
 

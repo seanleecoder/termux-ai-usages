@@ -24,6 +24,7 @@ import time
 
 LENGTHS = {'5h': 5 * 3600, '7d': 7 * 86400}  # label: length in seconds
 SAME_WINDOW = 3600  # tolerate differences between reset times from /usage and the status line
+RESET_PRECISION = 60  # /usage prints minutes at best
 LOCK_TIMEOUT = 0.1
 WARN, ALERT = 50, 80
 CYAN, YELLOW, RED, RESET = '\033[36m', '\033[33m', '\033[31m', '\033[0m'
@@ -146,10 +147,22 @@ def stored_times(kept):
     return fields
 
 
+def same_window(a, b):
+    """True when two readings that both have a reset time belong to one window.
+
+    Their resets may be SAME_WINDOW apart. But if the earlier reset had passed and the later
+    one had not when the newer reading was taken, they are two windows, however close.
+    """
+    first, last = sorted((a['resets_at'], b['resets_at']))
+    if first <= max(a['captured_at'] or 0, b['captured_at'] or 0) < last:
+        return last - first <= RESET_PRECISION
+    return last - first <= SAME_WINDOW
+
+
 def merge_window(a, b):
     """The reading to keep of two readings of the same window (either may be None).
 
-    A reset more than SAME_WINDOW later is a newer window and wins. Within one window
+    The later of two windows (see same_window) wins. Within one window
     the higher percentage wins, because usage never decreases until the reset.
     A redraw without a reset time can still belong to an older reading's active window.
     """
@@ -163,7 +176,7 @@ def merge_window(a, b):
                 return older
             return dict(newer, resets_at=reset)
         return newer
-    if abs(a['resets_at'] - b['resets_at']) > SAME_WINDOW:
+    if not same_window(a, b):
         return a if a['resets_at'] > b['resets_at'] else b
     if a['used'] != b['used']:
         return a if a['used'] > b['used'] else b

@@ -20,7 +20,11 @@
   session's number counts only when it is higher, or belongs to a new window. An
   idle session can no longer undo a drop, and a conflict in one window no longer
   holds back the other. Each window shows its own age, and a window without a
-  value shows `?`. Only Gemini quota is saved.
+  value shows `?`. Only Gemini quota is saved. The Antigravity status line still
+  shows what its own session reports.
+- A Claude or Antigravity window whose reset has passed shows `?` instead of
+  `reset` once a poll leaves it out. A new window that ends within an hour of the
+  old one's reset is recognised.
 - Saved Claude and Antigravity readings from the future, after the clock was set
   back, are ignored.
 - Claude, Codex and Antigravity are all polled every 10 minutes by default

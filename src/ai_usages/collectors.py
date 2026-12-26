@@ -28,7 +28,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from . import __version__, agy_statusline, claude_statusline, statusline_common
 from .notify import usage_text
 from .state import child_env, read_json, write_json
-from .statusline_common import LENGTHS, SAME_WINDOW, known as finite, merge_window
+from .statusline_common import LENGTHS, RESET_PRECISION, known as finite, merge_window, same_window
 
 POLL_INTERVAL = 10 * 60  # seconds between live reads of each tool
 
@@ -294,9 +294,6 @@ def claude_usage_windows(text, now):
 
 # Session readings merged with live ones: Claude Code and Antigravity ----------
 
-RESET_PRECISION = 60  # /usage prints minutes at best
-
-
 def confirms(live, saved):
     """True when a live percentage can be the saved one: shown the same, or its decimals cut off."""
     return usage_text(live) == usage_text(saved) or (float(live).is_integer() and 0 < saved - live < 1)
@@ -337,7 +334,7 @@ def predates_drop(saved, live, length):
         return saved['captured_at'] < end
     if end is None:
         return saved['resets_at'] - length <= at  # its window had begun by the live read
-    return abs(saved['resets_at'] - end) <= SAME_WINDOW
+    return same_window(saved, live)
 
 
 def merge_usage(saved, live, now, live_every, length):
@@ -357,9 +354,6 @@ def merge_usage(saved, live, now, live_every, length):
     if at < (saved['captured_at'] or 0):
         if saved_reset is not None and saved_reset <= saved['captured_at']:
             return live  # already over when it was drawn
-        if (saved_reset is not None and live_reset is not None and live_reset <= saved['captured_at']
-                and saved_reset - live_reset > RESET_PRECISION):
-            return saved  # the polled window was over by then, however close the two resets are
         if predates_drop(saved, live, length):
             return live
         if (saved_reset is None and live_reset is None and saved['used'] < live['used']
@@ -374,7 +368,7 @@ def merge_usage(saved, live, now, live_every, length):
         if live.get('reset_hour') is None and at < saved_reset and (confirmed or live['used'] >= saved['used']):
             return dict(live, used=max(saved['used'], live['used']), resets_at=saved_reset)
         return live
-    if abs(saved_reset - live_reset) > SAME_WINDOW:
+    if not same_window(saved, live):
         return saved if live_reset <= at < saved_reset else live  # a late answer about the finished window
     if not confirmed:
         return live
@@ -401,7 +395,7 @@ class SessionTool:
     """A tool whose status line saves the usage that its sessions see, merged by window with live polls.
 
     Its script's `readings(record, now)` returns the saved readings by label. A poll can
-    leave out a window, which then keeps its earlier reading and age.
+    leave out a window, which then keeps its earlier reading and age until its reset.
     """
 
     ident = script = saved_name = None
@@ -449,6 +443,10 @@ class SessionTool:
         saved = self.script.readings(record, now)
         kept = {label: merge_usage(saved.get(label), live.get(label), now, self.poller.every, length)
                 for label, length in LENGTHS.items()}
+        for label, window in kept.items():
+            if (polled and window and window['resets_at'] is not None and window['resets_at'] <= polled['captured_at']
+                    and (window['captured_at'] or 0) < polled['captured_at']):
+                kept[label] = None  # over, and left out by a later poll
         if not any(kept.values()):
             return no_data(self.ident, self.poller.error) if command else None
         empty = {'used': None, 'resets_at': None, 'captured_at': None}
