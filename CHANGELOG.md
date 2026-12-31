@@ -46,6 +46,8 @@
 - Corrected Claude reset times are kept, a late `/usage` answer about a finished
   window is ignored, and a percentage that `/usage` prints without its decimals
   no longer counts as a drop.
+- Claude's reset times show again: `/usage` now prints them as `Dec 31 at 6:50pm`
+  or `Jan 7, 2027 at 1pm`, which was not understood.
 - The README is now a short start page. Services, status lines, macOS, sources and
   privacy have their own pages in `docs/`.
 

@@ -242,7 +242,9 @@ USAGE_LINE = re.compile(
     r'(?:[ \t]*·[ \t]*(?:(?:\d+h(?: \d+m)?|\d+m) of 5h|day \d+ of 7))?'
     r'(?:[ \t]*·[ \t]*resets[ \t]+(.+?))?[ \t]*\r?$',
     re.MULTILINE | re.IGNORECASE)
-RESET = re.compile(r'^(?:(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2}),?\s+)?(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*'
+# 'Dec 6, 11:49am', or since 2.1.358 at the latest 'Dec 31 at 6:50pm' and 'Jan 7, 2027 at 1pm'.
+RESET = re.compile(r'^(?:(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})(?:,\s+(?P<year>\d{4}))?(?:\s+at|,)?\s+)?'
+                   r'(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*'
                    r'(?P<ampm>am|pm)\s*(?:\((?P<tz>[^)]*)\))?$', re.IGNORECASE)
 
 
@@ -262,8 +264,9 @@ def claude_reset_fields(text, now):
     try:
         if match['mon']:
             month = MONTHS.get(match['mon'].title())
-            when = datetime.datetime(today.year, month, int(match['day']), hour, minute, tzinfo=utc)
-            if when.timestamp() < now - 86400:  # a December run showing a January reset
+            year = int(match['year'] or today.year)
+            when = datetime.datetime(year, month, int(match['day']), hour, minute, tzinfo=utc)
+            if not match['year'] and when.timestamp() < now - 86400:  # a December run showing a January reset
                 when = when.replace(year=today.year + 1)
         else:
             when = today.replace(hour=hour, minute=minute, second=0, microsecond=0)

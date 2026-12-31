@@ -248,6 +248,19 @@ class ClaudeLiveTest(TempState):
             {'label': '5h', 'used': 11, 'resets_at': session, 'reset_hour': session},
             {'label': '7d', 'used': 22, 'resets_at': week, 'reset_hour': week}])
 
+    def test_parse_usage_with_at_and_year(self):
+        # Claude Code 2.1.358 prints the year only when it is not the current one.
+        week = collectors.iso_epoch('2027-01-07T13:00:00Z')
+        for at, used, progress, text, reset in (
+                ('2026-12-31T18:42:00Z', (27, 5), '4h 52m', 'Dec 31 at 6:50pm', '2026-12-31T18:50:00Z'),
+                ('2026-12-31T19:17:00Z', (0, 5), '7m', 'Jan 1, 2027 at 12:10am', '2027-01-01T00:10:00Z')):
+            with self.subTest(text=text):
+                lines = (f'Current session: {used[0]}% used · {progress} of 5h · resets {text} (UTC)\n'
+                         f'Current week (all models): {used[1]}% used · day 1 of 7 · resets Jan 7, 2027 at 1pm (UTC)\n')
+                self.assertEqual(collectors.claude_usage_windows(lines, collectors.iso_epoch(at)), [
+                    {'label': '5h', 'used': used[0], 'resets_at': collectors.iso_epoch(reset)},
+                    {'label': '7d', 'used': used[1], 'resets_at': week, 'reset_hour': week}])
+
     def test_short_progress_and_legacy_lines_without_resets(self):
         for duration in ('3h', '14m'):
             with self.subTest(duration=duration):
@@ -269,7 +282,11 @@ class ClaudeLiveTest(TempState):
         self.assertEqual(collectors.claude_reset('Jan 2, 4pm (UTC)', now), collectors.iso_epoch('2027-01-02T16:00:00Z'))
         self.assertEqual(collectors.claude_reset('1am (UTC)', now), collectors.iso_epoch('2026-12-31T01:00:00Z'))
         self.assertEqual(collectors.claude_reset('12:30pm', now), collectors.iso_epoch('2026-12-31T12:30:00Z'))
+        self.assertEqual(collectors.claude_reset('Jan 2 at 4pm (UTC)', now), collectors.iso_epoch('2027-01-02T16:00:00Z'))
+        self.assertEqual(collectors.claude_reset('Dec 1, 2026 at 4pm (UTC)', now),
+                         collectors.iso_epoch('2026-12-01T16:00:00Z'))  # a printed year is not moved forward
         self.assertIsNone(collectors.claude_reset('Dec 31, 4pm (Europe/Berlin)', now))
+        self.assertIsNone(collectors.claude_reset('Dec 31 at 4pm (Europe/Berlin)', now))
         self.assertIsNone(collectors.claude_reset('soon', now))
 
     def test_hour_only_reset_keeps_precise_same_window_time(self):
