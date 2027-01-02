@@ -70,6 +70,10 @@ idle session's old number. A new window with exactly the old percentage is
 recognised at the next poll or change. Headless runs (`agy -p`) draw no status
 line, so their usage shows on the next poll.
 
+Once the weekly limit is used up, agy reports the 5h window as `disabled`. A
+disabled window shows `?` until a poll reports a percentage again or a session
+reports a window that began after that poll.
+
 ## Codex
 
 Codex can report several limits. The main one is shown, and another one only

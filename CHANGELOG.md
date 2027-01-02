@@ -25,6 +25,9 @@
 - A Claude or Antigravity window whose reset has passed shows `?` instead of
   `reset` once a poll leaves it out. A new window that ends within an hour of the
   old one's reset is recognised.
+- An Antigravity window that agy reports as `disabled`, as it does with 5h once the
+  weekly limit is used up, shows `?` at the next poll instead of its last
+  percentage.
 - Saved Claude and Antigravity readings from the future, after the clock was set
   back, are ignored.
 - Claude, Codex and Antigravity are all polled every 10 minutes by default

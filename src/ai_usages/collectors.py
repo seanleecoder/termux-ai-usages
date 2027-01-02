@@ -117,7 +117,9 @@ def live_window(ident, window, latest):
         return False
     if ident == 'codex':  # reports any window length, and may leave out a percentage
         return LIVE_LABEL.fullmatch(label) is not None
-    return label in LENGTHS and used is not None and (ident != 'agy' or used <= 100 and reset != 0)
+    if used is None:  # a window that agy reports as disabled
+        return ident == 'agy' and label in LENGTHS and reset is None and set(window) == LIVE_WINDOW
+    return label in LENGTHS and (ident != 'agy' or used <= 100 and reset != 0)
 
 
 def live_reading(ident, record, now):
@@ -135,7 +137,7 @@ def live_reading(ident, record, now):
         return None
     if ident != 'codex' and len({window['label'] for window in windows}) < len(windows):
         return None
-    return record if any(window['used'] is not None for window in windows) else None
+    return record if any(ident == 'agy' or window['used'] is not None for window in windows) else None
 
 
 def newest(reading, earlier):
@@ -317,6 +319,8 @@ def resolve_reset(saved, live, now):
 
 def dropped_from(live, earlier, length):
     """The highest usage that `earlier` readings of the live read's window showed, or None when it did not drop."""
+    if live['used'] is None:
+        return None
     at, end = live['captured_at'], live['resets_at'] if live['resets_at'] is not None else live.get('reset_hour')
     began = (at if end is None else end) - length
     highs = [high for r in earlier if r and began <= (r['captured_at'] or 0) <= at
@@ -357,12 +361,16 @@ def merge_usage(saved, live, now, live_every, length):
     if at < (saved['captured_at'] or 0):
         if saved_reset is not None and saved_reset <= saved['captured_at']:
             return live  # already over when it was drawn
+        if live['used'] is None:  # disabled: idle sessions still redraw the old number, so only a later window counts
+            return saved if saved_reset is not None and saved_reset - length > at else live
         if predates_drop(saved, live, length):
             return live
         if (saved_reset is None and live_reset is None and saved['used'] < live['used']
                 and now - at < live_every):
             return live
         return merge_window(saved, live)
+    if live['used'] is None:
+        return live
     confirmed = confirms(live['used'], saved['used'])
     if saved_reset is None:
         return dict(live, used=max(saved['used'], live['used'])) if confirmed else live
@@ -807,19 +815,27 @@ class Codex:
 # Antigravity ---------------------------------------------------------------
 
 def agy_windows(text):
-    """Windows from `agy -p /usage` lines: group, window, percent REMAINING, reset time."""
+    """Windows from `agy -p /usage` lines: group, window, percent REMAINING, reset time.
+
+    Once the weekly limit is used up, agy reports the 5h window as 'disabled': its usage is unknown.
+    """
     windows = {}
     for line in text.splitlines():
         fields = [field.strip() for field in line.split('\t')]
-        if len(fields) != 4 or fields[0] != 'Gemini Models' or not fields[2].endswith('%'):
+        if len(fields) != 4 or fields[0] != 'Gemini Models':
             continue
         _, label, remaining, reset = fields
-        try:
-            used = 100.0 - float(remaining[:-1])
-        except ValueError:
+        if remaining == 'disabled':
+            used = reset = None
+        elif not remaining.endswith('%'):
             continue
-        if not 0 <= used <= 100:
-            continue
+        else:
+            try:
+                used = 100.0 - float(remaining[:-1])
+            except ValueError:
+                continue
+            if not 0 <= used <= 100:
+                continue
         if 'Five Hour' in label:
             short = '5h'
         elif 'Weekly' in label:

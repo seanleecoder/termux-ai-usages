@@ -5,6 +5,7 @@ import functools
 import io
 import json
 import os
+import re
 import select
 import shlex
 import shutil
@@ -1177,6 +1178,45 @@ class AntigravitySyncTest(TempState):
             self.assertIn(expected + ' · 7d', text)
         self.draw(end + 20, 4, '2026-12-06T17:03:50Z')  # a new session reading counts again
         self.assertIn('5h 4% ', notify.line(self.agy.collect(NOW + end + 30), NOW + end + 30))
+
+    def test_a_disabled_window_is_unknown_until_a_poll_or_a_later_window(self):
+        end = int(collectors.iso_epoch(self.RESET) - NOW)
+        used_up = AGY_OUTPUT.replace('\t100%\t', '\t0%\t')  # the weekly limit, with the 5h line that agy then prints
+        disabled = re.sub(r'(Gemini Models\tFive Hour[^\t]*\t)[^\n]*', r'\1disabled\t', used_up)
+        start = end - 4 * 3600
+        self.draw(start, 68)
+        self.check(start, 30, start, force=True)
+        self.run.return_value = collectors.agy_windows(disabled), None
+
+        def shown(at, client=self.agy, **options):
+            return notify.headline(client.collect(NOW + at, **options), NOW + at)
+
+        self.assertEqual(shown(start + 60, force=True), 'AGY ?/100⚠')
+        self.run.return_value = None, 'timeout'
+        for step, (used, reset) in enumerate(((68, self.RESET), (75, self.RESET), (20, None))):  # idle sessions
+            self.draw(start + 70 + step, used, reset)
+            self.assertEqual(shown(start + 70 + step), 'AGY ?/100⚠')
+        self.assertIn('5h ? · 7d 100%⚠ ↻6d (16m old)', notify.line(self.agy.collect(NOW + start + 1020), NOW + start + 1020))
+        restarted, run = self.client()
+        run.return_value = None, 'timeout'
+        self.assertEqual(shown(start + 400, restarted), 'AGY ?/100⚠')
+        self.draw(end + 60, 3, '2026-12-06T17:04:50Z')  # a window that began after the poll
+        self.assertEqual(shown(end + 70, restarted), 'AGY 3/100⚠')
+        run.return_value = collectors.agy_windows(AGY_OUTPUT.replace('98%', '88%').replace('T12:03:50Z', 'T17:04:50Z')), None
+        self.assertEqual(shown(end + 80, restarted, force=True), 'AGY 12/0')
+
+        self.assertEqual([w['label'] for w in collectors.agy_windows(disabled.replace('disabled', 'unavailable'))], ['7d'])
+        # Nor does an older reading of a window that, by a slow clock, begins after the poll, or a finished one.
+        poll = {'label': '5h', 'used': None, 'resets_at': None, 'captured_at': NOW}
+        for captured, reset in ((NOW - 60, NOW + 5 * 3600 + 30), (NOW + 6 * 3600, NOW + 5 * 3600 + 30)):
+            saved = {'used': 68, 'resets_at': reset, 'captured_at': captured, 'reset_captured_at': captured}
+            self.assertIs(collectors.merge_usage(saved, poll, NOW + 6 * 3600, 600, 5 * 3600), poll)
+        everything = [{'label': label, 'used': None, 'resets_at': None} for label in ('5h', '7d')]
+        run.return_value = everything, None
+        self.assertEqual(shown(end + 90, restarted, force=True), 'AGY ?/?')
+        self.assertEqual(shown(end + 95, self.client()[0]), 'AGY ?/?')
+        record = read_json(self.path)
+        self.assertEqual([collectors.live_reading(tool, record, NOW + end + 95) for tool in ('agy', 'claude')], [record, None])
 
     def test_a_window_without_a_value_is_unknown(self):
         self.agy.poller.every = 0
